@@ -1,6 +1,6 @@
 import './style.css';
 import { computeLayout, type Alignment, type Layout, type LayoutNode } from '../../src/graph/layout';
-import type { FileChange, HostMessage, LineStats, PushMode, Settings, WebviewMessage } from '../../src/protocol';
+import type { FileChange, HostMessage, LineStats, PushMode, RepoOption, Settings, WebviewMessage } from '../../src/protocol';
 import type { RebaseState } from '../../src/rebase/execute';
 import type { MergeState } from '../../src/merge/merge';
 import { checkoutTarget } from '../../src/graph/checkout';
@@ -27,7 +27,8 @@ interface State {
   settings: Settings;
   rebase: RebaseState | null;
   merging: MergeState | null;
-  repoName: string;
+  /** Root of the repo showing. */
+  repo?: string;
   layout?: Layout;
   expandedGaps: Set<string>;
   selection: string[];
@@ -45,7 +46,6 @@ const state: State = {
   settings: { alignment: 'top', subjects: 'head', headerHeight: 120, showMergedLanes: true },
   rebase: null,
   merging: null,
-  repoName: '',
   expandedGaps: new Set(),
   selection: [],
   busy: false,
@@ -71,6 +71,7 @@ const app = document.getElementById('app')!;
 app.innerHTML = `
   <div class="toolbar">
     <span class="repo"></span>
+    <select class="repo-select hidden" title="Repository"></select>
     <button data-act="refresh" title="Refresh">⟳ Refresh</button>
     <label>Align
       <select class="align">
@@ -121,6 +122,8 @@ const popover = $<HTMLDivElement>('.popover');
 const banner = $<HTMLDivElement>('.banner');
 const errorBox = $<HTMLDivElement>('.error');
 const ghost = $<HTMLDivElement>('.ghost');
+const repoName = $<HTMLSpanElement>('.repo');
+const repoSelect = $<HTMLSelectElement>('select.repo-select');
 const alignSelect = $<HTMLSelectElement>('select.align');
 const mergedLanesBox = $<HTMLInputElement>('input.merged-lanes');
 const modalBackdrop = $<HTMLDivElement>('.modal-backdrop');
@@ -137,6 +140,10 @@ const pushForm = $<HTMLFormElement>('form.push-dialog');
 
 $('[data-act=refresh]').addEventListener('click', () => send({ type: 'refresh' }));
 $('[data-act=more]').addEventListener('click', () => send({ type: 'loadMore' }));
+repoSelect.addEventListener('change', () => {
+  showRepo(repoSelect.value);
+  send({ type: 'selectRepo', root: repoSelect.value });
+});
 alignSelect.addEventListener('change', () => {
   state.settings.alignment = alignSelect.value as Alignment;
   relayout();
@@ -158,7 +165,6 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       state.settings = m.settings;
       state.rebase = m.rebase;
       state.merging = m.merging ?? null;
-      state.repoName = m.repoName;
       state.error = undefined;
       state.selection = state.selection.filter((s) => m.raw.commits[s]);
       if (state.pinned && !m.raw.commits[state.pinned]) state.pinned = undefined;
@@ -168,6 +174,9 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       renderDetails();
       break;
     }
+    case 'repos':
+      renderRepos(m.repos, m.active);
+      break;
     case 'merged':
       state.merged = m.merged;
       state.chains = m.chains ?? {};
@@ -189,6 +198,41 @@ window.addEventListener('message', (ev: MessageEvent<HostMessage>) => {
       break;
   }
 });
+
+// ---------- Repo choice ----------
+
+function renderRepos(repos: RepoOption[], active: string) {
+  repoSelect.replaceChildren(...repos.map((r) => new Option(r.name, r.root)));
+  repoSelect.value = active;
+  repoSelect.classList.toggle('hidden', repos.length < 2);
+  repoName.classList.toggle('hidden', repos.length >= 2);
+  repoName.textContent = repos.find((r) => r.root === active)?.name ?? '';
+  showRepo(active);
+}
+
+/** Clears everything from the previous repo: its commits mean nothing to the next one. */
+function showRepo(root: string) {
+  if (root === state.repo) return;
+  const switching = state.repo !== undefined;
+  state.repo = root;
+  if (!switching) return;
+  state.raw = undefined;
+  state.layout = undefined;
+  state.rebase = null;
+  state.merging = null;
+  state.error = undefined;
+  state.expandedGaps.clear();
+  state.selection = [];
+  state.files = undefined;
+  state.merged = {};
+  state.chains = {};
+  hidePopover(true);
+  renderDetails();
+  svg.replaceChildren();
+  headers.replaceChildren();
+  scroller.scrollTo(0, 0);
+  render();
+}
 
 // ---------- Layout + render ----------
 
@@ -220,7 +264,6 @@ function laneColor(lane: number, kind: string): string {
 }
 
 function renderChrome() {
-  $('.repo').textContent = state.repoName;
   alignSelect.value = state.settings.alignment;
   mergedLanesBox.checked = state.settings.showMergedLanes;
   errorBox.classList.toggle('hidden', !state.error);

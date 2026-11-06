@@ -8,5 +8,5 @@ const dir = process.argv[2] ?? process.cwd();
 const git = new Git(dir);
 const [raw, rebase] = await Promise.all([loadRepo(git, { trunkCommits: 50 }), rebaseState(git)]);
 process.stdout.write(
-  JSON.stringify({ type: 'graph', raw, settings: { alignment: 'top', subjects: 'head', headerHeight: 120, showMergedLanes: true }, rebase: rebase ?? null, repoName: dir.split('/').pop() }),
+  JSON.stringify({ type: 'graph', raw, settings: { alignment: 'top', subjects: 'head', headerHeight: 120, showMergedLanes: true }, rebase: rebase ?? null }),
 );

@@ -13,6 +13,11 @@ export interface Settings {
   headerHeight: number;
 }
 
+export interface RepoOption {
+  root: string;
+  name: string;
+}
+
 export type PushMode = 'normal' | 'forceWithLease' | 'force';
 
 export interface FileChange {
@@ -34,7 +39,9 @@ export interface LineStats {
 }
 
 export type HostMessage =
-  | { type: 'graph'; raw: RawGraph; settings: Settings; rebase: RebaseState | null; merging: MergeState | null; repoName: string }
+  | { type: 'graph'; raw: RawGraph; settings: Settings; rebase: RebaseState | null; merging: MergeState | null }
+  /** The repos to choose from, and the root of the one showing. */
+  | { type: 'repos'; repos: RepoOption[]; active: string }
   /** `left`/`right` are the refs actually diffed (older first). */
   | { type: 'files'; shas: string[]; files: FileChange[]; left: string; right: string }
   /** `chains`: merged-in side chains already on trunk, by chain top (hidden from the graph). */
@@ -50,6 +57,7 @@ export type WebviewMessage = WebviewMessageBody & {
 type WebviewMessageBody =
   | { type: 'ready' }
   | { type: 'refresh' }
+  | { type: 'selectRepo'; root: string }
   | { type: 'loadMore' }
   | { type: 'setAlignment'; alignment: Alignment }
   | { type: 'setShowMergedLanes'; show: boolean }

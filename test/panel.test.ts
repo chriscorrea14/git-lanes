@@ -11,6 +11,9 @@ const h = vi.hoisted(() => ({
   infoAnswer: undefined as string | undefined,
   infos: [] as unknown[][],
   warnings: [] as unknown[][],
+  folders: undefined as undefined | string[],
+  panel: undefined as undefined | { title: string; disposed: boolean; [key: string]: unknown },
+  disposePanel: undefined as undefined | (() => void),
 }));
 
 vi.mock('vscode', () => {
@@ -34,11 +37,20 @@ vi.mock('vscode', () => {
     },
     ConfigurationTarget: { Global: 1 },
     window: {
-      createWebviewPanel: () => ({
+      createWebviewPanel: (_type: string, title: string) => (h.panel = {
+        title,
+        disposed: false,
         iconPath: undefined,
         visible: true,
         reveal() {},
-        onDidDispose: event(),
+        dispose() {
+          this.disposed = true;
+          h.disposePanel?.();
+        },
+        onDidDispose: (fn: () => void) => {
+          h.disposePanel = fn;
+          return { dispose() {} };
+        },
         onDidChangeViewState: event(),
         webview: {
           html: '',
@@ -74,6 +86,9 @@ vi.mock('vscode', () => {
       },
     },
     workspace: {
+      get workspaceFolders() {
+        return h.folders?.map((fsPath) => ({ uri: { fsPath } }));
+      },
       getConfiguration: () => ({ get: (_k: string, d: unknown) => d, update: async () => {} }),
       onDidChangeConfiguration: event(),
       onDidCloseTextDocument: event(),
@@ -83,31 +98,42 @@ vi.mock('vscode', () => {
   };
 });
 
-const { GraphPanel } = await import('../src/webview/panel');
+const { GraphPanel, workspaceRepoRoots } = await import('../src/webview/panel');
 const { registerAdditionsView } = await import('../src/diff/diffs');
 registerAdditionsView({ subscriptions: [] } as never);
 
 let repo: TestRepo;
 afterEach(() => {
+  h.disposePanel?.();
+  h.disposePanel = undefined;
+  h.folders = undefined;
   repo?.dispose();
   h.posted.length = 0;
   h.commands.length = 0;
   h.warnings.length = 0;
 });
 
-function open() {
+const repositoryAt = (dir: string) => ({ rootUri: { fsPath: dir }, state: { onDidChange: () => ({ dispose() {} }) } });
+
+function open(repositories: ReturnType<typeof repositoryAt>[] = [], opened?: (r: unknown) => void, closed?: (r: unknown) => void) {
   const api = {
     git: { path: 'git' },
-    repositories: [],
-    onDidOpenRepository: () => ({ dispose() {} }),
-    onDidCloseRepository: () => ({ dispose() {} }),
+    repositories,
+    onDidOpenRepository: (fn: (r: unknown) => void) => {
+      opened?.(fn);
+      return { dispose() {} };
+    },
+    onDidCloseRepository: (fn: (r: unknown) => void) => {
+      closed?.(fn);
+      return { dispose() {} };
+    },
     toGitUri: (u: { fsPath: string }, ref: string) => {
       const gitUri = `${u.fsPath}@${ref}`;
       // Like a real Uri, toString identifies it (non-enumerable so toEqual ignores it).
       return Object.defineProperty({ gitUri }, 'toString', { value: () => gitUri });
     },
   };
-  const repository = { rootUri: { fsPath: repo.dir }, state: { onDidChange: () => ({ dispose() {} }) } };
+  const repository = repositories[0] ?? repositoryAt(repo.dir);
   const store = new Map<string, unknown>();
   const globalState = { get: (k: string, d: unknown) => (store.has(k) ? store.get(k) : d), update: async (k: string, v: unknown) => void store.set(k, v) };
   GraphPanel.show({ extensionUri: { fsPath: '/ext' }, globalState } as never, api as never, repository as never);
@@ -576,5 +602,150 @@ describe('GraphPanel', () => {
     await send({ type: 'rebaseStep', step: 'abort' });
     expect(last('graph').rebase).toBeNull();
     expect(repo.rev('feat')).toBe(f1);
+  });
+});
+
+describe('workspaceRepoRoots', () => {
+  it('offers the repos of the workspace folders, not their worktrees, submodules or stray repos', () => {
+    const roots = ['/w/app', '/w/app/third_party/sub', '/w/lib', '/w/lib-wt', '/elsewhere/repo'];
+    expect(workspaceRepoRoots(roots, ['/w/app', '/w/lib'])).toEqual(['/w/app', '/w/lib']);
+  });
+
+  it('finds the repo around a folder that is inside one, picking the innermost', () => {
+    const roots = ['/w/app', '/w/app/third_party/sub'];
+    expect(workspaceRepoRoots(roots, ['/w/app/apps'])).toEqual(['/w/app']);
+    expect(workspaceRepoRoots(roots, ['/w/app/third_party/sub/src'])).toEqual(['/w/app/third_party/sub']);
+  });
+
+  it('offers every repo inside a folder that is not itself in a repo', () => {
+    expect(workspaceRepoRoots(['/w/a', '/w/b', '/x/c'], ['/w'])).toEqual(['/w/a', '/w/b']);
+  });
+
+  it('does not confuse a sibling whose name starts the same', () => {
+    expect(workspaceRepoRoots(['/w/lib', '/w/lib-wt'], ['/w/lib-wt'])).toEqual(['/w/lib-wt']);
+  });
+
+  it('falls back to every repo when no folder matches or none is open', () => {
+    expect(workspaceRepoRoots(['/a', '/b'], ['/elsewhere'])).toEqual(['/a', '/b']);
+    expect(workspaceRepoRoots(['/a', '/b'], [])).toEqual(['/a', '/b']);
+  });
+});
+
+describe('repo dropdown', () => {
+  let other: TestRepo;
+  afterEach(() => other?.dispose());
+
+  /** Two repos, each with a `feat` branch; the first is showing. */
+  async function openTwo(...hooks: [((r: unknown) => void)?, ((r: unknown) => void)?]) {
+    repo = new TestRepo();
+    repo.commit('r1');
+    repo.checkout('-b', 'feat');
+    const f1 = repo.commit('in first');
+    repo.checkout('main');
+    other = new TestRepo();
+    other.commit('o1');
+    other.checkout('-b', 'feat');
+    other.commit('in second');
+    other.checkout('-b', 'second-only');
+    other.checkout('main');
+    const repos = [repositoryAt(repo.dir), repositoryAt(other.dir)];
+    open(repos, ...hooks);
+    await send({ type: 'ready' });
+    return { repos, f1 };
+  }
+  const branches = () => last('graph').raw.branches.map((b) => b.name);
+
+  it('lists the repos by name with the current one active, and switches the graph in the same tab', async () => {
+    await openTwo();
+    const names = (dir: string) => dir.split('/').pop()!;
+    const sorted = [repo.dir, other.dir].sort((a, b) => names(a).localeCompare(names(b)));
+    expect(last('repos').repos).toEqual(sorted.map((root) => ({ root, name: names(root) })));
+    expect(last('repos').active).toBe(repo.dir);
+    expect(branches()).toEqual(['feat']);
+    const firstPanel = h.panel;
+
+    await send({ type: 'selectRepo', root: other.dir });
+    expect(h.panel).toBe(firstPanel);
+    expect(h.panel!.title).toBe(`Git Lanes: ${names(other.dir)}`);
+    expect(last('repos').active).toBe(other.dir);
+    expect(branches()).toEqual(['feat', 'second-only']);
+
+    await send({ type: 'selectRepo', root: repo.dir });
+    expect(branches()).toEqual(['feat']);
+  });
+
+  it('only offers the repos of the workspace folders, plus the one showing', async () => {
+    repo = new TestRepo();
+    repo.commit('r1');
+    other = new TestRepo();
+    other.commit('o1');
+    const third = new TestRepo();
+    third.commit('t1');
+    h.folders = [repo.dir];
+    open([repositoryAt(third.dir), repositoryAt(repo.dir), repositoryAt(other.dir)]);
+    await send({ type: 'ready' });
+    expect(last('repos').repos.map((r) => r.root).sort()).toEqual([repo.dir, third.dir].sort());
+    third.dispose();
+  });
+
+  it('finishes an operation in the repo it started in, even after switching', async () => {
+    await openTwo();
+    h.warningAnswer = 'Delete';
+    h.infoAnswer = undefined;
+    const deleting = send({ type: 'deleteBranch', branch: 'feat' });
+    await send({ type: 'selectRepo', root: other.dir });
+    await deleting;
+    expect(repo.sh('branch', '--list', 'feat')).toBe('');
+    expect(other.sh('branch', '--list', 'feat')).toContain('feat');
+  });
+
+  it("undoes in the operation's own repo after switching away", async () => {
+    await openTwo();
+    h.warningAnswer = 'Delete';
+    let undo: (answer: string) => void = () => {};
+    const { window } = await import('vscode');
+    const original = window.showInformationMessage;
+    (window as { showInformationMessage: unknown }).showInformationMessage = () => new Promise((resolve) => (undo = resolve));
+    const deleting = send({ type: 'deleteBranch', branch: 'feat' });
+    await vi.waitFor(() => expect(repo.sh('branch', '--list', 'feat')).toBe(''));
+    await send({ type: 'selectRepo', root: other.dir });
+    undo('Undo');
+    await deleting;
+    (window as { showInformationMessage: unknown }).showInformationMessage = original;
+    expect(repo.sh('branch', '--list', 'feat')).toContain('feat');
+    expect(branches()).toEqual(['feat', 'second-only']);
+  });
+
+  it('drops late results from the repo it switched away from', async () => {
+    const { f1 } = await openTwo();
+    h.posted.length = 0;
+    const listing = send({ type: 'listFiles', shas: [f1] });
+    await send({ type: 'selectRepo', root: other.dir });
+    await listing;
+    expect(h.posted.some((m) => (m as HostMessage).type === 'files')).toBe(false);
+  });
+
+  it('keeps the list current as repos open and close, moving on if the showing one closes', async () => {
+    let onOpen: (r: unknown) => void = () => {};
+    let onClose: (r: unknown) => void = () => {};
+    const { repos } = await openTwo((fn) => (onOpen = fn as never), (fn) => (onClose = fn as never));
+    const roots = () => last('repos').repos.map((r) => r.root);
+    const late = repositoryAt('/somewhere/else');
+    repos.push(late);
+    onOpen(late);
+    expect(roots()).toContain('/somewhere/else');
+
+    repos.pop();
+    onClose(late);
+    expect(roots()).not.toContain('/somewhere/else');
+
+    const first = repos.shift()!;
+    onClose(first);
+    await vi.waitFor(() => expect(last('repos').active).toBe(other.dir));
+    await vi.waitFor(() => expect(branches()).toEqual(['feat', 'second-only']));
+
+    const second = repos.shift()!;
+    onClose(second);
+    expect(h.panel!.disposed).toBe(true);
   });
 });

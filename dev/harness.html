@@ -27,7 +27,12 @@
     postMessage(m) {
       window.harnessLog.push(m);
       console.log('[webview → host]', JSON.stringify(m));
-      if (m.type === 'ready' || m.type === 'refresh') {
+      if (m.type === 'selectRepo') window.harnessRepo = m.root;
+      if (m.type === 'ready' || m.type === 'selectRepo') {
+        const repos = [{ root: '/w/alpha', name: 'alpha' }, { root: '/w/beta', name: 'beta' }];
+        window.postMessage({ type: 'repos', repos, active: window.harnessRepo ?? repos[0].root }, '*');
+      }
+      if (m.type === 'ready' || m.type === 'refresh' || m.type === 'selectRepo') {
         fetch(`graph.json?${Date.now()}`).then((r) => r.json()).then((g) => {
           window.postMessage(g, '*');
           // Pretend the first other branch was squash-merged, to show the marker.

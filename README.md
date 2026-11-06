@@ -15,7 +15,8 @@ credentials (SSH keys or a credential helper); Git Lanes never prompts for passw
 ## Use
 
 Run **Git Lanes: Show Graph** from the Command Palette, or click the branch icon in the Source
-Control title bar.
+Control title bar. In a workspace with several repos, the dropdown next to Refresh switches between
+them.
 
 | Do | To |
 | --- | --- |

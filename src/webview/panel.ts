@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { diffRefs, listFilesBetween, openAll, openDiff } from '../diff/diffs';
@@ -30,20 +30,172 @@ function settings(): Omit<Settings, 'headerHeight'> & { trunk: string; trunkComm
   };
 }
 
-export class GraphPanel {
-  private static panels = new Map<string, GraphPanel>();
+const isWithin = (dir: string, parent: string) => dir === parent || dir.startsWith(parent + path.sep);
 
-  static show(context: vscode.ExtensionContext, api: API, repo: Repository, log?: vscode.LogOutputChannel): void {
-    const key = repo.rootUri.fsPath;
-    const existing = GraphPanel.panels.get(key);
-    if (existing) {
-      existing.panel.reveal();
-      return;
-    }
-    GraphPanel.panels.set(key, new GraphPanel(context, api, repo, log));
+/**
+ * Which repos to offer, given all the ones VS Code knows about (it also opens worktrees, submodules
+ * and the repos of stray files): for each workspace folder, the repo it's in, or else the repos
+ * inside it. Every repo if that finds none.
+ */
+export function workspaceRepoRoots(roots: string[], folders: string[]): string[] {
+  const kept = new Set<string>();
+  for (const folder of folders) {
+    const around = roots.filter((r) => isWithin(folder, r)).sort((x, y) => y.length - x.length)[0];
+    const found = around ? [around] : roots.filter((r) => isWithin(r, folder));
+    found.forEach((r) => kept.add(r));
+  }
+  return kept.size ? roots.filter((r) => kept.has(r)) : roots;
+}
+
+function realPath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+/** The repos to offer in this window. */
+export function offeredRepos(api: API): Repository[] {
+  const rootOf = (r: Repository) => realPath(r.rootUri.fsPath);
+  const folders = (vscode.workspace.workspaceFolders ?? []).map((f) => realPath(f.uri.fsPath));
+  const kept = new Set(workspaceRepoRoots(api.repositories.map(rootOf), folders));
+  return api.repositories.filter((r) => kept.has(rootOf(r)));
+}
+
+/** The Git Lanes tab. It shows one repo at a time and hands the webview's messages to that repo's session. */
+export class GraphPanel {
+  private static current?: GraphPanel;
+
+  /** Opens or reveals the tab, switching to `repo` if given. */
+  static show(context: vscode.ExtensionContext, api: API, repo: Repository | undefined, log?: vscode.LogOutputChannel): void {
+    const shell = (GraphPanel.current ??= new GraphPanel(context, api, log));
+    shell.panel.reveal();
+    const target = repo ?? shell.active?.repo ?? offeredRepos(api)[0];
+    if (target) void shell.activate(target);
   }
 
-  private readonly panel: vscode.WebviewPanel;
+  readonly panel: vscode.WebviewPanel;
+  private readonly sessions = new Map<string, RepoSession>();
+  private readonly disposables: vscode.Disposable[] = [];
+  private active?: RepoSession;
+
+  private constructor(
+    private readonly context: vscode.ExtensionContext,
+    private readonly api: API,
+    private readonly log?: vscode.LogOutputChannel,
+  ) {
+    const dist = vscode.Uri.joinPath(context.extensionUri, 'dist');
+    this.panel = vscode.window.createWebviewPanel('gitLanes', 'Git Lanes', vscode.ViewColumn.Active, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [dist],
+    });
+    const icon = (theme: string) => vscode.Uri.joinPath(context.extensionUri, 'media', 'icons', `lanes-${theme}.svg`);
+    this.panel.iconPath = { light: icon('light'), dark: icon('dark') };
+    this.panel.webview.html = this.html(dist);
+
+    this.disposables.push(
+      this.panel.onDidDispose(() => this.dispose()),
+      this.panel.webview.onDidReceiveMessage((m: WebviewMessage) => this.onMessage(m)),
+      this.panel.onDidChangeViewState(() => {
+        if (this.panel.visible) this.active?.refreshIfStale();
+      }),
+      api.onDidOpenRepository(() => this.postRepos()),
+      api.onDidCloseRepository((r) => this.onRepoClosed(r)),
+    );
+  }
+
+  private dispose(): void {
+    GraphPanel.current = undefined;
+    this.sessions.forEach((s) => s.dispose());
+    this.sessions.clear();
+    this.disposables.forEach((d) => d.dispose());
+  }
+
+  /** Whether `session` is what the tab is showing right now. */
+  isShowing(session: RepoSession): boolean {
+    return this.active === session && this.panel.visible;
+  }
+
+  /** Posts for the showing repo only: a repo switched away from may still be finishing something. */
+  postFrom(session: RepoSession, message: HostMessage): void {
+    if (this.active === session) void this.panel.webview.postMessage(message);
+  }
+
+  private async onMessage(m: WebviewMessage): Promise<void> {
+    if (m.type === 'selectRepo') {
+      const repo = this.api.repositories.find((r) => r.rootUri.fsPath === m.root);
+      if (repo) await this.activate(repo);
+      return;
+    }
+    if (m.type === 'ready') this.postRepos();
+    await this.active?.onMessage(m);
+  }
+
+  private async activate(repo: Repository): Promise<void> {
+    const root = repo.rootUri.fsPath;
+    if (this.active?.repo.rootUri.fsPath === root) return;
+    let session = this.sessions.get(root);
+    if (!session) {
+      session = new RepoSession(this.context, this.api, repo, this, this.log);
+      this.sessions.set(root, session);
+    }
+    this.active = session;
+    this.panel.title = `Git Lanes: ${path.basename(root)}`;
+    this.postRepos();
+    await session.shown();
+  }
+
+  private postRepos(): void {
+    const repos = offeredRepos(this.api);
+    const showing = this.active?.repo;
+    if (showing && !repos.some((r) => r.rootUri.fsPath === showing.rootUri.fsPath)) repos.push(showing);
+    const roots = repos.map((r) => r.rootUri.fsPath);
+    const nameOf = (root: string) => path.basename(root);
+    const options = roots
+      // Two repos named the same can only be told apart by their paths.
+      .map((root) => ({ root, name: roots.filter((x) => nameOf(x) === nameOf(root)).length > 1 ? root : nameOf(root) }))
+      .sort((x, y) => x.name.localeCompare(y.name));
+    void this.panel.webview.postMessage({ type: 'repos', repos: options, active: showing?.rootUri.fsPath ?? '' });
+  }
+
+  private onRepoClosed(repo: Repository): void {
+    const root = repo.rootUri.fsPath;
+    const session = this.sessions.get(root);
+    session?.dispose();
+    this.sessions.delete(root);
+    if (this.active !== session || !session) return this.postRepos();
+    this.active = undefined;
+    const next = offeredRepos(this.api).find((r) => r.rootUri.fsPath !== root);
+    if (next) void this.activate(next);
+    else this.panel.dispose();
+  }
+
+  private html(dist: vscode.Uri): string {
+    const webview = this.panel.webview;
+    const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
+    const script = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.js'));
+    const style = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.css'));
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="stylesheet" href="${style}">
+<title>Git Lanes</title>
+</head>
+<body>
+<div id="app"></div>
+<script nonce="${nonce}" src="${script}"></script>
+</body>
+</html>`;
+  }
+}
+
+/** One repo's graph: its git, caches and operations. An operation stays in its repo even if the tab switches away. */
+class RepoSession {
   private readonly git: Git;
   private readonly disposables: vscode.Disposable[] = [];
   private raw?: RawGraph;
@@ -54,11 +206,13 @@ export class GraphPanel {
   private readonly mergeDetector: MergeDetector;
   private merged: Record<string, MergedInfo> = {};
   private mergedChains: Record<string, MergedInfo> = {};
+  private busy = 0;
 
-  private constructor(
+  constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly api: API,
-    private readonly repo: Repository,
+    readonly repo: Repository,
+    private readonly shell: GraphPanel,
     private readonly log?: vscode.LogOutputChannel,
   ) {
     this.git = new Git(repo.rootUri.fsPath, api.git.path, (args, r, ms) => {
@@ -69,23 +223,7 @@ export class GraphPanel {
       else log?.info(line);
     });
     this.mergeDetector = new MergeDetector(this.git);
-    const dist = vscode.Uri.joinPath(context.extensionUri, 'dist');
-    this.panel = vscode.window.createWebviewPanel(
-      'gitLanes',
-      `Git Lanes: ${path.basename(repo.rootUri.fsPath)}`,
-      vscode.ViewColumn.Active,
-      { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [dist] },
-    );
-    const icon = (theme: string) => vscode.Uri.joinPath(context.extensionUri, 'media', 'icons', `lanes-${theme}.svg`);
-    this.panel.iconPath = { light: icon('light'), dark: icon('dark') };
-    this.panel.webview.html = this.html(dist);
-
     this.disposables.push(
-      this.panel.onDidDispose(() => this.dispose()),
-      this.panel.webview.onDidReceiveMessage((m: WebviewMessage) => this.onMessage(m)),
-      this.panel.onDidChangeViewState(() => {
-        if (this.panel.visible && this.stale) this.refresh();
-      }),
       repo.state.onDidChange(() => this.scheduleRefresh()),
       vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration('gitLanes')) this.refresh();
@@ -93,14 +231,23 @@ export class GraphPanel {
     );
   }
 
-  private dispose(): void {
-    GraphPanel.panels.delete(this.repo.rootUri.fsPath);
+  dispose(): void {
     clearTimeout(this.refreshTimer);
     this.disposables.forEach((d) => d.dispose());
   }
 
+  /** The tab just switched to this repo. */
+  shown(): Promise<void> {
+    this.post({ type: 'busy', busy: this.busy > 0 });
+    return this.refresh();
+  }
+
+  refreshIfStale(): void {
+    if (this.stale) void this.refresh();
+  }
+
   private post(message: HostMessage): void {
-    void this.panel.webview.postMessage(message);
+    this.shell.postFrom(this, message);
   }
 
   private scheduleRefresh(): void {
@@ -109,7 +256,7 @@ export class GraphPanel {
   }
 
   private refresh(): Promise<void> {
-    if (!this.panel.visible) {
+    if (!this.shell.isShowing(this)) {
       this.stale = true;
       return Promise.resolve();
     }
@@ -140,7 +287,6 @@ export class GraphPanel {
         },
         rebase: rebase ?? null,
         merging: merging ?? null,
-        repoName: path.basename(this.repo.rootUri.fsPath),
       });
       // Squash/rebase-merge detection can take a few seconds the first time; don't hold up the graph.
       void this.detectMerged(raw);
@@ -166,7 +312,7 @@ export class GraphPanel {
     }
   }
 
-  private async onMessage(m: WebviewMessage): Promise<void> {
+  async onMessage(m: WebviewMessage): Promise<void> {
     // `t` is when the webview sent it: a large gap means the extension host was busy.
     const transit = m.t ? ` (+${Date.now() - m.t} ms to arrive)` : '';
     if (m.type !== 'listFiles' && m.type !== 'probeRemote') this.log?.info(`webview: ${JSON.stringify({ ...m, t: undefined })}${transit}`);
@@ -477,11 +623,13 @@ export class GraphPanel {
   }
 
   private async withBusy<T>(fn: () => Thenable<T>): Promise<T> {
+    this.busy++;
     this.post({ type: 'busy', busy: true });
     try {
       return await fn();
     } finally {
-      this.post({ type: 'busy', busy: false });
+      this.busy--;
+      this.post({ type: 'busy', busy: this.busy > 0 });
     }
   }
 
@@ -539,26 +687,5 @@ export class GraphPanel {
       await undoRebase(git, result.undo);
       await this.refresh();
     }
-  }
-
-  private html(dist: vscode.Uri): string {
-    const webview = this.panel.webview;
-    const nonce = Array.from({ length: 32 }, () => Math.floor(Math.random() * 36).toString(36)).join('');
-    const script = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.js'));
-    const style = webview.asWebviewUri(vscode.Uri.joinPath(dist, 'webview.css'));
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<link rel="stylesheet" href="${style}">
-<title>Git Lanes</title>
-</head>
-<body>
-<div id="app"></div>
-<script nonce="${nonce}" src="${script}"></script>
-</body>
-</html>`;
   }
 }
