@@ -65,6 +65,8 @@ type WebviewMessageBody =
   | { type: 'listFiles'; shas: string[] }
   | { type: 'openDiff'; shas: string[]; file: FileChange }
   | { type: 'openAll'; shas: string[] }
+  /** Open the file itself (its working copy) rather than a diff. */
+  | { type: 'openFile'; shas: string[]; file: FileChange }
   | { type: 'copy'; text: string }
   | { type: 'checkout'; ref: string }
   | { type: 'deleteBranch'; branch: string }

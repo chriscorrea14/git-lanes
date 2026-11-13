@@ -4,6 +4,7 @@ import type { FileChange, HostMessage, LineStats, PushMode, RepoOption, Settings
 import type { RebaseState } from '../../src/rebase/execute';
 import type { MergeState } from '../../src/merge/merge';
 import { checkoutTarget } from '../../src/graph/checkout';
+import { searchCommits } from '../../src/graph/search';
 import { draggableLane, invalidReason, invalidTargets } from '../../src/rebase/plan';
 import type { MergedInfo } from '../../src/git/merged';
 import type { RawGraph } from '../../src/types';
@@ -40,6 +41,8 @@ interface State {
   merged: Record<string, MergedInfo>;
   /** Merged-in side chains already on trunk, by chain top: not drawn. */
   chains: Record<string, MergedInfo>;
+  /** Search of HEAD's history: matching commits, newest first, and which one is current (-1: none). */
+  search: { query: string; matches: string[]; current: number };
 }
 
 const state: State = {
@@ -51,6 +54,7 @@ const state: State = {
   busy: false,
   merged: {},
   chains: {},
+  search: { query: '', matches: [], current: -1 },
 };
 
 /** Merge info for a branch, if it still applies to the branch's current tip. */
@@ -81,6 +85,12 @@ app.innerHTML = `
     </label>
     <label title="Draw lanes for commits merged into a branch from elsewhere. Off: merges show as diamonds; hover one to see what it merged."><input type="checkbox" class="merged-lanes"> Merged lanes</label>
     <button data-act="more" title="Load 100 more trunk commits">More history</button>
+    <span class="search">
+      <input type="search" class="search-box" placeholder="Search HEAD history" title="Subject, message, author or SHA · Enter: next · Shift+Enter: previous · Ctrl/⌘+F" spellcheck="false">
+      <span class="search-count"></span>
+      <button data-act="search-prev" title="Previous match (Shift+Enter)">↑</button>
+      <button data-act="search-next" title="Next match (Enter)">↓</button>
+    </span>
     <span class="hint">Click: details · Ctrl/⌘-click: compare two · Drag a branch commit onto another commit: rebase</span>
   </div>
   <div class="banner hidden"></div>
@@ -125,6 +135,8 @@ const ghost = $<HTMLDivElement>('.ghost');
 const repoName = $<HTMLSpanElement>('.repo');
 const repoSelect = $<HTMLSelectElement>('select.repo-select');
 const alignSelect = $<HTMLSelectElement>('select.align');
+const searchBox = $<HTMLInputElement>('input.search-box');
+const searchCount = $<HTMLSpanElement>('.search-count');
 const mergedLanesBox = $<HTMLInputElement>('input.merged-lanes');
 const modalBackdrop = $<HTMLDivElement>('.modal-backdrop');
 const toast = $<HTMLDivElement>('.toast');
@@ -140,6 +152,29 @@ const pushForm = $<HTMLFormElement>('form.push-dialog');
 
 $('[data-act=refresh]').addEventListener('click', () => send({ type: 'refresh' }));
 $('[data-act=more]').addEventListener('click', () => send({ type: 'loadMore' }));
+searchBox.addEventListener('input', () => {
+  state.search.query = searchBox.value;
+  updateSearch();
+  goToMatch(0);
+});
+searchBox.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') stepMatch(ev.shiftKey ? -1 : 1);
+  else if (ev.key === 'Escape') {
+    // Clear the search only; the document's Escape handler would also close the details pane.
+    ev.stopPropagation();
+    clearSearch();
+    searchBox.blur();
+  }
+});
+$('[data-act=search-prev]').addEventListener('click', () => stepMatch(-1));
+$('[data-act=search-next]').addEventListener('click', () => stepMatch(1));
+document.addEventListener('keydown', (ev) => {
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault();
+    searchBox.focus();
+    searchBox.select();
+  }
+});
 repoSelect.addEventListener('change', () => {
   showRepo(repoSelect.value);
   send({ type: 'selectRepo', root: repoSelect.value });
@@ -226,6 +261,8 @@ function showRepo(root: string) {
   state.files = undefined;
   state.merged = {};
   state.chains = {};
+  searchBox.value = '';
+  state.search = { query: '', matches: [], current: -1 };
   hidePopover(true);
   renderDetails();
   svg.replaceChildren();
@@ -244,8 +281,50 @@ function relayout() {
     hiddenChains: new Set(Object.keys(state.chains)),
     hideMergedLanes: !state.settings.showMergedLanes,
   });
+  updateSearch();
   render();
   replacePinned();
+}
+
+// ---------- Search ----------
+
+/** Re-runs the search (the graph or the query changed), staying on the same match if it's still there. */
+function updateSearch() {
+  const s = state.search;
+  const was = s.matches[s.current];
+  s.matches = state.raw && state.layout ? searchCommits(state.raw, state.layout.headPath, s.query) : [];
+  s.current = was && s.matches.includes(was) ? s.matches.indexOf(was) : s.matches.length ? 0 : -1;
+}
+
+function stepMatch(by: number) {
+  const n = state.search.matches.length;
+  if (n) goToMatch((state.search.current + by + n) % n);
+}
+
+/** Makes match `i` current and scrolls to it, opening the collapsed gap it's in if need be. */
+function goToMatch(i: number) {
+  const s = state.search;
+  s.current = s.matches.length ? i : -1;
+  const sha = s.matches[s.current];
+  const layout = state.layout;
+  if (sha && layout && !layout.nodeBySha.has(sha)) {
+    const gap = layout.gaps.find((g) => g.hidden.includes(sha));
+    if (gap) {
+      state.expandedGaps.add(gap.key);
+      relayout();
+    } else render();
+  } else render();
+  const node = sha ? state.layout?.nodeBySha.get(sha) : undefined;
+  if (node) {
+    const svgTop = svg.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    scroller.scrollTo({ top: svgTop + rowY(node.row) - scroller.clientHeight / 2 });
+  }
+}
+
+function clearSearch() {
+  searchBox.value = '';
+  state.search = { query: '', matches: [], current: -1 };
+  render();
 }
 
 const laneX = (column: number) => PAD_X + column * LANE_W + LANE_W / 2;
@@ -264,6 +343,8 @@ function laneColor(lane: number, kind: string): string {
 }
 
 function renderChrome() {
+  const { query, matches, current } = state.search;
+  searchCount.textContent = !query.trim() ? '' : matches.length ? `${current + 1} of ${matches.length}` : 'No results';
   alignSelect.value = state.settings.alignment;
   mergedLanesBox.checked = state.settings.showMergedLanes;
   errorBox.classList.toggle('hidden', !state.error);
@@ -374,6 +455,11 @@ function render() {
   for (const sha of state.selection) {
     const n = layout.nodeBySha.get(sha);
     if (n) el('rect', { x: 0, y: n.row * ROW_H, width, height: ROW_H, class: 'band selected' }, bands);
+  }
+  const currentMatch = state.search.matches[state.search.current];
+  for (const sha of state.search.matches) {
+    const n = layout.nodeBySha.get(sha);
+    if (n) el('rect', { x: msgX - 4, y: n.row * ROW_H, width: width - msgX + 4, height: ROW_H, class: `band match${sha === currentMatch ? ' current' : ''}` }, bands);
   }
 
   // Gaps.
@@ -620,11 +706,24 @@ function renderDetails() {
       li.querySelector('.status')!.after(st);
       li.title = `${f.oldPath ? `${f.oldPath} → ` : ''}${f.path}\nClick to open diff`;
       li.addEventListener('click', () => send({ type: 'openDiff', shas: sel, file: f }));
+      const openBtn = document.createElement('button');
+      openBtn.className = 'open-file';
+      openBtn.title = 'Open file';
+      openBtn.innerHTML = FILE_ICON;
+      openBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        send({ type: 'openFile', shas: sel, file: f });
+      });
+      li.append(openBtn);
       list.append(li);
     }
   details.append(list);
   replacePinned();
 }
+
+/** A page with a folded corner (the usual "go to file" icon). */
+const FILE_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 1.5h5l3.5 3.5v9.5h-8.5z M9 1.5v3.5h3.5" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>';
 
 /** "+12 ~3 −4" with zero parts omitted. */
 function statsEl(st: LineStats): HTMLElement {

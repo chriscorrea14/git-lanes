@@ -21,10 +21,11 @@ them.
 | Do | To |
 | --- | --- |
 | Hover a commit | See SHA, full message, author, date, refs |
-| Click a commit | Pin that popover. Each branch the commit is on gets a row: `name: [Checkout] [Push] [Merge into current] [Delete]` (confirmations and Undo where it matters); at the remote trunk's tip you can merge it into the current branch and list changed files with line counts (`+added ~modified −deleted`); click a file for its diff |
+| Click a commit | Pin that popover. Each branch the commit is on gets a row: `name: [Checkout] [Push] [Merge into current] [Delete]` (confirmations and Undo where it matters); at the remote trunk's tip you can merge it into the current branch and list changed files with line counts (`+added ~modified −deleted`); click a file for its diff, or its file icon to open the file itself (the working copy; the commit's version if the file is gone) |
 | Click the selected commit again | Close its popover and details |
 | Double-click a commit | Check it out: the local branch whose tip it is, otherwise a detached HEAD at that commit |
 | Ctrl/⌘-click a second commit | Compare the two, as if applying the first commit you clicked onto the second (the second is the base); **Open all changes** opens the multi-file diff. Ctrl/⌘-click a selected commit to drop it. The popover hides while Ctrl/⌘ is held, so it can't cover the next commit |
+| Ctrl/⌘+F, or the search box | Search HEAD's history by subject, message, author or SHA prefix. Enter / Shift+Enter step through matches (opening collapsed history as needed); Escape clears. Only loaded commits are searched: use **More history** to go further back |
 | Escape | Close the popover and details pane (or cancel a drag in progress) |
 | Drag a branch commit onto another commit | Rebase that whole branch (fork point → tip) onto the target, after a confirm dialog. **Undo** is offered afterwards |
 | Click `… N commits …` | Expand collapsed trunk history |

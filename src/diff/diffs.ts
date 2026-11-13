@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { Git } from '../git/gitCli';
@@ -167,6 +168,22 @@ export async function openDiff(api: API, git: Git, shas: string[], file: FileCha
   await vscode.commands.executeCommand('vscode.diff', l ?? emptyUri(file.path), r ?? emptyUri(file.path), title, {
     preview: true,
   });
+}
+
+/**
+ * Opens the file itself, editable: the working copy. If it's no longer in the working tree, the
+ * version from the commit (read-only; for a deleted file, the version before the deletion).
+ */
+export async function openFile(api: API, git: Git, shas: string[], file: FileChange): Promise<void> {
+  const working = path.join(git.cwd, file.path);
+  if (statSync(working, { throwIfNoEntry: false })?.isFile()) {
+    await vscode.window.showTextDocument(vscode.Uri.file(working));
+    return;
+  }
+  const [left, right] = await diffRefs(git, shas);
+  const [, l, r] = uris(api, git.cwd, file, left, right);
+  await vscode.window.showTextDocument((r ?? l)!, { preview: true });
+  vscode.window.setStatusBarMessage(`${file.path} isn't in the working tree; showing it at ${short(r ? right : left)}`, 4000);
 }
 
 export async function openAll(api: API, git: Git, shas: string[]): Promise<void> {

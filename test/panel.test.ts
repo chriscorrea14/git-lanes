@@ -605,6 +605,30 @@ describe('GraphPanel', () => {
   });
 });
 
+describe('openFile', () => {
+  it('opens the working copy of a changed file, or its version in the commit once it is gone', async () => {
+    repo = new TestRepo();
+    repo.commit('m1');
+    const added = repo.commit('add notes', 'notes.txt', 'hello');
+    const emptied = repo.commit('empty notes', 'notes.txt', '');
+    repo.sh('rm', '-q', 'notes.txt');
+    repo.sh('commit', '-q', '-m', 'really remove notes');
+    const gone = repo.rev('HEAD');
+    repo.commit('keep', 'kept.txt', 'kept');
+    open();
+    await send({ type: 'ready' });
+
+    await send({ type: 'openFile', shas: [repo.rev('HEAD')], file: { status: 'A', path: 'kept.txt' } });
+    expect(h.commands.at(-1)).toMatchObject(['showTextDocument', { fsPath: `${repo.dir}/kept.txt` }]);
+
+    await send({ type: 'openFile', shas: [added], file: { status: 'A', path: 'notes.txt' } });
+    expect(h.commands.at(-1)).toMatchObject(['showTextDocument', { gitUri: `${repo.dir}/notes.txt@${added}` }]);
+
+    await send({ type: 'openFile', shas: [gone], file: { status: 'D', path: 'notes.txt' } });
+    expect(h.commands.at(-1)).toMatchObject(['showTextDocument', { gitUri: `${repo.dir}/notes.txt@${emptied}` }]);
+  });
+});
+
 describe('workspaceRepoRoots', () => {
   it('offers the repos of the workspace folders, not their worktrees, submodules or stray repos', () => {
     const roots = ['/w/app', '/w/app/third_party/sub', '/w/lib', '/w/lib-wt', '/elsewhere/repo'];

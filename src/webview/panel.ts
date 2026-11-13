@@ -1,7 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { diffRefs, listFilesBetween, openAll, openDiff } from '../diff/diffs';
+import { diffRefs, listFilesBetween, openAll, openDiff, openFile } from '../diff/diffs';
 import { Git } from '../git/gitCli';
 import type { API, Repository } from '../git/gitApi';
 import { MergeDetector, type MergedInfo } from '../git/merged';
@@ -343,6 +343,8 @@ class RepoSession {
           return await openDiff(this.api, this.git, m.shas, m.file);
         case 'openAll':
           return await openAll(this.api, this.git, m.shas);
+        case 'openFile':
+          return await openFile(this.api, this.git, m.shas, m.file);
         case 'copy':
           await vscode.env.clipboard.writeText(m.text);
           vscode.window.setStatusBarMessage(`Copied ${m.text}`, 2000);
