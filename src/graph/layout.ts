@@ -13,6 +13,8 @@ export interface Lane {
   isHead: boolean;
   /** Horizontal position. Merged side-chains may share a column. */
   column: number;
+  /** Lane whose colour this one takes: a side chain from that branch's own history. */
+  colorLane?: number;
 }
 
 export interface LayoutNode {
@@ -96,6 +98,36 @@ function exclusiveCounts(raw: RawGraph, trunkSet: Set<string>): Map<string, numb
 /** The branch a merge commit was made on, from a message like "Merge branch 'x' into y". */
 const mergedInto = (subject: string) => /\binto '?([^'\s]+)'?\s*$/.exec(subject)?.[1];
 
+/** The branch a merge brought in, from "Merge branch 'x' …", "Merge remote-tracking branch 'origin/x' …" or "Merge x into …". */
+const mergedFrom = (subject: string) =>
+  /^Merge (?:remote-tracking )?branch(?:es)? '([^']+)'/.exec(subject)?.[1] ?? /^Merge (\S+) into /.exec(subject)?.[1];
+
+/**
+ * Commits a merge brought in from a local branch's own history, though they're not on its
+ * first-parent chain: e.g. a `git pull` merge ("Merge branch 'x' of <url> into x") brings in commits
+ * pushed to x from elsewhere. Returns commit -> that branch's name.
+ */
+function ownSideChains(raw: RawGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
+  const names = (ref: string, name: string) => ref === name || raw.remotes.some((r) => ref === `${r}/${name}`);
+  const home = new Map<string, string | null>();
+  const firstParents = new Map<string, Set<string>>();
+  for (const c of Object.values(raw.commits)) {
+    const from = c.parents.length > 1 ? mergedFrom(c.subject) : undefined;
+    const branch = from && raw.branches.find((b) => !b.detached && names(from, b.name));
+    if (!branch) continue;
+    let own = firstParents.get(branch.name);
+    if (!own) {
+      firstParents.set(branch.name, (own = new Set()));
+      for (let sha: string | undefined = branch.tip; sha && isBranchCommit(sha); sha = raw.commits[sha].parents[0]) own.add(sha);
+    }
+    for (let sha: string | undefined = c.parents[1]; sha && isBranchCommit(sha) && !own.has(sha); sha = raw.commits[sha].parents[0]) {
+      const was = home.get(sha);
+      home.set(sha, was === undefined || was === branch.name ? branch.name : null);
+    }
+  }
+  return new Map([...home].filter((e): e is [string, string] => e[1] !== null));
+}
+
 /**
  * Shared history to leave for a base branch: when two branches share a first-parent chain, the
  * branch with fewer commits normally takes it, which is right for a stack whose base hasn't moved
@@ -163,15 +195,22 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
   const reserved = reservedForBases(raw, isBranchCommit);
+  const sideHome = ownSideChains(raw, isBranchCommit);
   const claimedBranches = new Set<string>();
-  /** Lanes that stopped at a commit reserved for a base branch, and where. */
+  /** The branch whose history a lane holds: its own name, or for a side chain, the branch it came from. */
+  const laneHome = new Map<Lane, string | undefined>();
+  /** Lanes that stopped at a commit left for another branch, and where; and every such commit. */
   const stopped: [Lane, string][] = [];
-  const claimChain = (start: string, lane: Lane, leaveReserved = false) => {
+  const forkedOff = new Set<string>();
+  const claimChain = (start: string, lane: Lane, leaveOthers = false) => {
     let sha: string | undefined = start;
     while (sha && isBranchCommit(sha) && !owner.has(sha)) {
       const base = reserved.get(sha);
-      if (leaveReserved && sha !== start && base && base !== lane.name && !claimedBranches.has(base)) {
+      const home = sideHome.get(sha);
+      const others = (base && base !== lane.name && !claimedBranches.has(base)) || (home && home !== laneHome.get(lane));
+      if (leaveOthers && sha !== start && others) {
         stopped.push([lane, sha]);
+        forkedOff.add(sha);
         return;
       }
       owner.set(sha, lane.index);
@@ -192,11 +231,26 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       column: 0,
     };
     lanes.push(lane);
+    laneHome.set(lane, b.name);
     claimChain(b.tip, lane, true);
   }
-  // A base that didn't reach the commits left for it (e.g. it stops at a stack base's tip): the
-  // lane that left them carries on.
-  for (const [lane, sha] of stopped) if (!owner.has(sha)) claimChain(sha, lane);
+  /** Lanes that left commits for another branch carry on with any that branch didn't take. */
+  const resumeStopped = (keepSideChains: boolean) => {
+    let resumed = false;
+    for (const [lane, sha] of stopped.splice(0)) {
+      if (owner.has(sha)) continue;
+      if (keepSideChains && sideHome.has(sha)) stopped.push([lane, sha]);
+      else {
+        claimChain(sha, lane);
+        resumed = true;
+      }
+    }
+    return resumed;
+  };
+  // A base that didn't reach the commits left for it (e.g. it stops at a stack base's tip). Side
+  // chains of a branch's own history get their sub-lane below first.
+  resumeStopped(true);
+
   // Commits only reachable through a merge's second parent get unlabeled sub-lanes.
   const mergedInto = new Map<number, number>();
   const foldedMerges: Record<string, string> = {};
@@ -213,22 +267,45 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     }
     return seen.size;
   };
-  for (let i = 1; i < lanes.length; i++) {
-    for (const sha of lanes[i].commits) {
-      for (const p of raw.commits[sha].parents.slice(1)) {
-        if (!isBranchCommit(p) || owner.has(p)) continue;
-        if (opts.hideMergedLanes || opts.hiddenChains?.has(p)) {
-          foldedMerges[sha] = p;
-          foldedSizes[p] ??= countHidden(p);
-          continue;
+  // Whether hiding the chain from `top` would hide a commit another branch forks off. Stops where
+  // another branch's own history starts: that gets its own sub-lane.
+  const holdsForkPoint = (top: string) => {
+    const home = sideHome.get(top);
+    const seen = new Set<string>();
+    const stack = [top];
+    while (stack.length) {
+      const c = stack.pop()!;
+      if (seen.has(c) || !isBranchCommit(c) || owner.has(c) || (c !== top && sideHome.has(c) && sideHome.get(c) !== home)) continue;
+      if (forkedOff.has(c)) return true;
+      seen.add(c);
+      stack.push(...raw.commits[c].parents);
+    }
+    return false;
+  };
+  const addSideLanes = () => {
+    for (let i = 1; i < lanes.length; i++) {
+      for (const sha of lanes[i].commits) {
+        for (const p of raw.commits[sha].parents.slice(1)) {
+          if (!isBranchCommit(p) || owner.has(p)) continue;
+          if ((opts.hideMergedLanes || opts.hiddenChains?.has(p)) && !holdsForkPoint(p)) {
+            foldedMerges[sha] = p;
+            foldedSizes[p] ??= countHidden(p);
+            continue;
+          }
+          delete foldedMerges[sha];
+          const home = sideHome.get(p);
+          const colorLane = home ? lanes.find((l) => l.name === home)?.index : undefined;
+          const lane: Lane = { index: lanes.length, kind: 'merged', commits: [], isHead: false, column: 0, colorLane };
+          lanes.push(lane);
+          laneHome.set(lane, home);
+          mergedInto.set(lane.index, i);
+          claimChain(p, lane, true);
         }
-        const lane: Lane = { index: lanes.length, kind: 'merged', commits: [], isHead: false, column: 0 };
-        lanes.push(lane);
-        mergedInto.set(lane.index, i);
-        claimChain(p, lane);
       }
     }
-  }
+  };
+  do addSideLanes();
+  while (resumeStopped(false));
 
   // --- Edges. ---
   const resolve = (sha: string): string | undefined =>
@@ -419,7 +496,11 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   // Renumber lanes left to right.
   const byColumn = [...order].sort((a, b) => lanes[a].column - lanes[b].column || order.indexOf(a) - order.indexOf(b));
   const newIndex = new Map(byColumn.map((old, i) => [old, i]));
-  const sortedLanes = byColumn.map((old) => ({ ...lanes[old], index: newIndex.get(old)! }));
+  const sortedLanes = byColumn.map((old) => {
+    const lane = { ...lanes[old], index: newIndex.get(old)! };
+    if (lane.colorLane !== undefined) lane.colorLane = newIndex.get(lane.colorLane);
+    return lane;
+  });
   for (const [sha, lane] of owner) owner.set(sha, newIndex.get(lane)!);
 
   // --- Refs, unpushed state. ---

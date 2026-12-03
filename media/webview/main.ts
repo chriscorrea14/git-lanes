@@ -337,6 +337,12 @@ function el<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, 
   return node;
 }
 
+/** A lane's colour in the current layout: side chains of a branch's own history take its colour. */
+const colorOf = (layout: Layout, lane: number) => {
+  const own = layout.lanes[lane].colorLane ?? lane;
+  return laneColor(own, layout.lanes[own].kind);
+};
+
 function laneColor(lane: number, kind: string): string {
   if (kind === 'trunk') return 'var(--lane-trunk)';
   return `var(--lane-${lane % 8})`;
@@ -500,7 +506,7 @@ function render() {
     const onHead = layout.headPath.has(e.from) && layout.headPath.has(e.to);
     el(
       'path',
-      { d, class: `edge ${e.kind}${onHead ? ' on-head' : ' off'}`, stroke: laneColor(a.lane, layout.lanes[a.lane].kind), 'data-from': e.from, 'data-to': e.to },
+      { d, class: `edge ${e.kind}${onHead ? ' on-head' : ' off'}`, stroke: colorOf(layout, a.lane), 'data-from': e.from, 'data-to': e.to },
       edgeLayer,
     );
   }
@@ -509,7 +515,7 @@ function render() {
   const nodeLayer = el('g', { class: 'nodes' }, svg);
   for (const n of layout.nodes) {
     const lane = layout.lanes[n.lane];
-    const color = laneColor(n.lane, lane.kind);
+    const color = colorOf(layout, n.lane);
     const g = el('g', { class: `node${layout.headPath.has(n.sha) ? ' on-head' : ' off'}`, 'data-sha': n.sha, transform: `translate(${laneX(n.column)},${rowY(n.row)})` }, nodeLayer);
     el('circle', { r: LANE_W / 2, class: 'hit' }, g);
     if (state.selection.includes(n.sha)) el('circle', { r: DOT_R + 4, class: 'sel-ring', stroke: color }, g);
@@ -532,7 +538,7 @@ function render() {
     const labels = nodes.flatMap((n) =>
       (layout.refs[n.sha] ?? [])
         .filter((r) => r.kind !== 'branch' || !laneNames.has(r.name))
-        .map((r) => ({ ...r, color: laneColor(n.lane, layout.lanes[n.lane].kind), sha: n.sha })),
+        .map((r) => ({ ...r, color: colorOf(layout, n.lane), sha: n.sha })),
     );
     if (!pick && !labels.length) continue;
     const t = el('text', { x: msgX, y: rowY(row) + 4, class: 'msg' }, msgs);

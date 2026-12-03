@@ -54,6 +54,10 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
   is comes from, in order: whose remote copy has the shared commits, an upstream naming the other
   branch, merges in the shared history made "into" one of them, and what the reflog says the branch
   was created from. With no evidence, the branch with fewer commits gets it.
+- Commits a merge brought in from a branch's own history (a `git pull` merge, "Merge branch 'x' of
+  … into x", or "Merge x into …") are drawn in that branch's colour, joined to the merge by its
+  dashed line, and other branches built on them fork off them. They stay shown with merged lanes
+  hidden if a branch forks off them.
 - Hollow dots are commits not yet pushed to the branch's upstream; a dashed ring marks the commit
   the upstream points at. Headers show `↑ahead ↓behind`.
 - `✓ merged` after a branch name means its changes are already on trunk even though its commits aren't:

@@ -252,6 +252,73 @@ describe('which branch was branched off which', () => {
   });
 });
 
+describe("commits merged in from a branch's own history", () => {
+  // x2 pulled c1..c3 (pushed to X from elsewhere); G was then started on top of c3.
+  const pulled = (subject: string, branches: Spec['branches'] = { X: 'x3', G: 'g1' }): Spec => ({
+    trunk: ['m1'],
+    commits: { x3: ['x2'], x2: ['x1', 'c3'], g1: ['c3'], c3: ['c2'], c2: ['c1'], c1: ['x1'], x1: ['m1'] },
+    branches,
+    subjects: { x2: subject },
+  });
+  const PULL = "Merge branch 'X' of https://example.com/repo into X";
+  const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!.commits;
+
+  it("draws them as the branch's own (its colour), with other branches forking off them", () => {
+    const l = layout(pulled(PULL));
+    expect(laneOf(l, 'X')).toEqual(['x3', 'x2', 'x1']);
+    expect(laneOf(l, 'G')).toEqual(['g1']);
+    const side = l.lanes.find((x) => x.commits[0] === 'c3')!;
+    expect(side).toMatchObject({ kind: 'merged', commits: ['c3', 'c2', 'c1'] });
+    expect(side.colorLane).toBe(l.lanes.findIndex((x) => x.name === 'X'));
+    expect(edgeKinds(l)).toEqual(['c1->x1:fork', 'g1->c3:fork', 'x1->m1:fork', 'x2->c3:merge']);
+  });
+
+  it('reads the unquoted "Merge X into Y" form too', () => {
+    expect(laneOf(layout(pulled('Merge X into the main merge')), 'G')).toEqual(['g1']);
+  });
+
+  it('keeps them shown when merged lanes are hidden, since a branch forks off them', () => {
+    const l = computeLayout(graph(pulled(PULL)), { alignment: 'top', hideMergedLanes: true });
+    expect(laneOf(l, 'G')).toEqual(['g1']);
+    expect(l.nodeBySha.has('c3')).toBe(true);
+    expect(l.foldedMerges).toEqual({});
+  });
+
+  it('still folds them when hidden and nothing forks off them', () => {
+    const l = computeLayout(graph(pulled(PULL, { X: 'x3' })), { alignment: 'top', hideMergedLanes: true });
+    expect(l.foldedMerges).toEqual({ x2: 'c3' });
+  });
+
+  it("stops another side chain where the branch's own history starts, shown or hidden", () => {
+    // X merged a deleted branch F (f1, built on X's own o2), and its own o-chain, which pulled in c1..c2.
+    const spec: Spec = {
+      trunk: ['m1'],
+      commits: { x3: ['x2', 'f1'], x2: ['x1', 'o2'], f1: ['o2'], o2: ['o1', 'c2'], o1: ['x1'], g1: ['c2'], c2: ['c1'], c1: ['x1'], x1: ['m1'] },
+      branches: { X: 'x3', G: 'g1' },
+      subjects: { x3: "Merge branch 'F' into X", x2: 'Merge X into the main merge', o2: "Merge branch 'X' of https://example.com/repo into X" },
+    };
+    const xLane = (l: Layout) => l.lanes.findIndex((x) => x.name === 'X');
+    const sideLane = (l: Layout, top: string) => l.lanes.find((x) => x.commits[0] === top);
+
+    const shown = layout(spec);
+    expect(sideLane(shown, 'f1')?.commits).toEqual(['f1']);
+    expect(sideLane(shown, 'o2')).toMatchObject({ commits: ['o2', 'o1'], colorLane: xLane(shown) });
+    expect(sideLane(shown, 'c2')).toMatchObject({ commits: ['c2', 'c1'], colorLane: xLane(shown) });
+    expect(laneOf(shown, 'G')).toEqual(['g1']);
+
+    const hidden = computeLayout(graph(spec), { alignment: 'top', hideMergedLanes: true });
+    expect(hidden.foldedMerges).toEqual({ x3: 'f1' });
+    expect(sideLane(hidden, 'o2')?.commits).toEqual(['o2', 'o1']);
+    expect(sideLane(hidden, 'c2')?.commits).toEqual(['c2', 'c1']);
+    expect(laneOf(hidden, 'G')).toEqual(['g1']);
+  });
+
+  it('leaves commits merged in from another branch with that branch', () => {
+    const l = layout(pulled("Merge branch 'G' into X"));
+    expect(laneOf(l, 'G').slice(0, 4)).toEqual(['g1', 'c3', 'c2', 'c1']);
+  });
+});
+
 describe('row packing', () => {
   const spec: Spec = {
     trunk: ['m4', 'm3', 'm2', 'm1'],
