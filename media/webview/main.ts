@@ -5,6 +5,7 @@ import type { RebaseState } from '../../src/rebase/execute';
 import type { MergeState } from '../../src/merge/merge';
 import { checkoutTarget } from '../../src/graph/checkout';
 import { searchCommits } from '../../src/graph/search';
+import { otherUpstream } from '../../src/graph/upstream';
 import { draggableLane, invalidReason, invalidTargets } from '../../src/rebase/plan';
 import type { MergedInfo } from '../../src/git/merged';
 import type { RawGraph } from '../../src/types';
@@ -416,9 +417,12 @@ function render() {
     let label = lane.name ?? 'merged';
     if (lane.isHead) label = `● ${label}`;
     if (b?.worktree) label += ' ⎇';
+    // Counts against another branch (e.g. the one this was created from) say so.
+    const tracks = b && otherUpstream(b);
     if (b?.upstream && b.ahead + b.behind > 0) {
       const diverged = b.ahead > 0 && b.behind > 0 && !(b.upstreamSha && layout.nodeBySha.has(b.upstreamSha));
-      label += diverged ? ` (diverged ↑${b.ahead} ↓${b.behind})` : ` ↑${b.ahead} ↓${b.behind}`;
+      const vs = tracks ? ` vs ${tracks}` : '';
+      label += diverged ? ` (diverged ↑${b.ahead} ↓${b.behind}${vs})` : ` ↑${b.ahead} ↓${b.behind}${vs}`;
     }
     h.textContent = label;
     const mergedHere = lane.kind === 'branch' ? mergedInfo(lane.name) : undefined;
@@ -431,7 +435,11 @@ function render() {
     h.title = [
       lane.name ?? 'Commits merged from a branch that no longer exists',
       mergedHere && `${mergedText(mergedHere)} (safe to delete)`,
-      b?.upstream ? `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}` : lane.kind === 'branch' && 'not on any remote yet (all commits unpushed)',
+      b?.upstream
+        ? tracks
+          ? `upstream: ${b.upstream}, another branch (↑↓ compare with it)`
+          : `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}`
+        : lane.kind === 'branch' && 'not on any remote yet (all commits unpushed)',
       b?.worktree && `checked out in worktree ${b.worktree}`,
     ]
       .filter(Boolean)
