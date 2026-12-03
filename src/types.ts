@@ -28,6 +28,8 @@ export interface Branch {
   detached?: boolean;
   /** Path of another worktree that has this branch checked out (git won't check it out here too). */
   worktree?: string;
+  /** What the branch was created from, per its reflog (a branch or remote-branch name), if it says. */
+  createdFrom?: string;
 }
 
 export interface RawGraph {

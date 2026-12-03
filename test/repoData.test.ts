@@ -133,6 +133,21 @@ describe('loadRepo', () => {
     }
   });
 
+  it('reads what each branch was created from out of the reflogs', async () => {
+    repo = new TestRepo();
+    const m1 = repo.commit('m1');
+    repo.checkout('-b', 'base');
+    repo.commit('b1');
+    repo.checkout('-b', 'feat'); // logged as "Created from HEAD"
+    repo.commit('f1');
+    repo.sh('branch', 'other', 'base');
+    repo.sh('branch', 'from-sha', m1);
+    repo.checkout('main');
+    const raw = await loadRepo(repo.git, { trunkCommits: 50 });
+    const from = Object.fromEntries(raw.branches.map((b) => [b.name, b.createdFrom]));
+    expect(from).toEqual({ base: 'main', feat: 'base', other: 'base', 'from-sha': undefined });
+  });
+
   it('parses worktree list output', () => {
     const out = 'worktree /a\nHEAD 1\nbranch refs/heads/main\n\nworktree /b\nHEAD 2\ndetached\n\nworktree /c\nHEAD 3\nbranch refs/heads/x/y\n';
     expect([...parseWorktrees(out)]).toEqual([

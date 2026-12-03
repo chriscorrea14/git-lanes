@@ -93,6 +93,60 @@ function exclusiveCounts(raw: RawGraph, trunkSet: Set<string>): Map<string, numb
   return counts;
 }
 
+/** The branch a merge commit was made on, from a message like "Merge branch 'x' into y". */
+const mergedInto = (subject: string) => /\binto '?([^'\s]+)'?\s*$/.exec(subject)?.[1];
+
+/**
+ * Shared history to leave for a base branch: when two branches share a first-parent chain, the
+ * branch with fewer commits normally takes it, which is right for a stack whose base hasn't moved
+ * but backwards once the base moves on after the other branched off it. Evidence of which was
+ * branched off which, strongest first: whose remote copy has the fork point, an upstream naming
+ * the other branch, merges in the shared history made "into" one of them, and what the reflog
+ * says the branch was created from.
+ * Returns commit -> name of the branch it's reserved for.
+ */
+function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
+  const firstParents = (tip: string | undefined) => {
+    const out: string[] = [];
+    for (let sha = tip; sha && isBranchCommit(sha); sha = raw.commits[sha].parents[0]) out.push(sha);
+    return out;
+  };
+  const names = (ref: string | undefined, name: string) => !!ref && (ref === name || raw.remotes.some((r) => ref === `${r}/${name}`));
+  const branches = raw.branches
+    .filter((b) => !b.detached)
+    .map((b) => {
+      const chain = firstParents(b.tip);
+      // The commits pushed under this branch's own name.
+      const ownRemote = b.upstreamRemote && b.upstream === `${b.upstreamRemote}/${b.name}` ? b.upstreamSha : undefined;
+      return { b, chain, set: new Set(chain), remote: new Set(firstParents(ownRemote)) };
+    })
+    .filter((x) => x.chain.length);
+
+  const reserved = new Map<string, string | null>();
+  for (const [i, x] of branches.entries()) {
+    for (const y of branches.slice(i + 1)) {
+      const fork = x.chain.findIndex((sha) => y.set.has(sha));
+      if (fork < 0) continue;
+      const shared = x.chain.slice(fork);
+      const prefer = (forX: boolean, forY: boolean) => (forX === forY ? undefined : forX ? x : y);
+      const base =
+        prefer(x.remote.has(shared[0]), y.remote.has(shared[0])) ??
+        prefer(names(y.b.upstream, x.b.name), names(x.b.upstream, y.b.name)) ??
+        prefer(
+          shared.some((sha) => mergedInto(raw.commits[sha].subject) === x.b.name),
+          shared.some((sha) => mergedInto(raw.commits[sha].subject) === y.b.name),
+        ) ??
+        prefer(names(y.b.createdFrom, x.b.name), names(x.b.createdFrom, y.b.name));
+      if (!base) continue;
+      for (const sha of shared) {
+        const was = reserved.get(sha);
+        reserved.set(sha, was === undefined || was === base.b.name ? base.b.name : null);
+      }
+    }
+  }
+  return new Map([...reserved].filter((e): e is [string, string] => e[1] !== null));
+}
+
 export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const trunkSet = new Set(raw.trunk.commits);
   const isBranchCommit = (sha: string) => !!raw.commits[sha] && !trunkSet.has(sha);
@@ -108,15 +162,25 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const ordered = [...raw.branches].sort(
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
-  const claimChain = (start: string, lane: Lane) => {
+  const reserved = reservedForBases(raw, isBranchCommit);
+  const claimedBranches = new Set<string>();
+  /** Lanes that stopped at a commit reserved for a base branch, and where. */
+  const stopped: [Lane, string][] = [];
+  const claimChain = (start: string, lane: Lane, leaveReserved = false) => {
     let sha: string | undefined = start;
     while (sha && isBranchCommit(sha) && !owner.has(sha)) {
+      const base = reserved.get(sha);
+      if (leaveReserved && sha !== start && base && base !== lane.name && !claimedBranches.has(base)) {
+        stopped.push([lane, sha]);
+        return;
+      }
       owner.set(sha, lane.index);
       lane.commits.push(sha);
       sha = raw.commits[sha].parents[0];
     }
   };
   for (const b of ordered) {
+    claimedBranches.add(b.name);
     if (!isBranchCommit(b.tip) || owner.has(b.tip)) continue;
     const lane: Lane = {
       index: lanes.length,
@@ -128,8 +192,11 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       column: 0,
     };
     lanes.push(lane);
-    claimChain(b.tip, lane);
+    claimChain(b.tip, lane, true);
   }
+  // A base that didn't reach the commits left for it (e.g. it stops at a stack base's tip): the
+  // lane that left them carries on.
+  for (const [lane, sha] of stopped) if (!owner.has(sha)) claimChain(sha, lane);
   // Commits only reachable through a merge's second parent get unlabeled sub-lanes.
   const mergedInto = new Map<number, number>();
   const foldedMerges: Record<string, string> = {};

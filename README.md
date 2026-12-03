@@ -50,6 +50,10 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
 
 - Lane 0 is the trunk (`origin/HEAD`, falling back to `main`/`master`). Feature lanes show only
   commits not on trunk; a stacked branch sits right of the branch it is built on.
+- When two branches share history, it's drawn on the one the other was branched off. Which one that
+  is comes from, in order: whose remote copy has the shared commits, an upstream naming the other
+  branch, merges in the shared history made "into" one of them, and what the reflog says the branch
+  was created from. With no evidence, the branch with fewer commits gets it.
 - Hollow dots are commits not yet pushed to the branch's upstream; a dashed ring marks the commit
   the upstream points at. Headers show `↑ahead ↓behind`.
 - `✓ merged` after a branch name means its changes are already on trunk even though its commits aren't:

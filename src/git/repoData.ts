@@ -1,4 +1,6 @@
 import { realpathSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import * as path from 'node:path';
 import type { Branch, Commit, RawGraph } from '../types';
 import type { Git } from './gitCli';
 
@@ -60,8 +62,48 @@ async function detectTrunk(git: Git, localNames: Set<string>, configured?: strin
   throw new Error('Could not determine a trunk branch; set gitLanes.trunk.');
 }
 
+/** A reflog line ("<old> <new> <who> <time> <tz>\t<message>"): its time (seconds) and message. */
+export function parseReflogLine(line: string): { time: number; message: string } | undefined {
+  const m = /^\S+ \S+ .*> (\d+) [+-]\d{4}\t(.*)$/.exec(line);
+  return m ? { time: Number(m[1]), message: m[2] } : undefined;
+}
+
+const readLines = async (file: string) => (await readFile(file, 'utf8').catch(() => '')).split('\n').filter(Boolean);
+
+/**
+ * What each branch was created from, per its reflog's first entry ("branch: Created from X").
+ * `git checkout -b` records X as HEAD; then the checkout logged in a HEAD log (this checkout's or a
+ * worktree's) at that moment names the branch it came from. Missing when the reflog doesn't say:
+ * expired, or created from a bare commit.
+ */
+export async function readCreatedFrom(commonDir: string, names: string[]): Promise<Map<string, string>> {
+  const created = new Map<string, { from: string; time: number }>();
+  await Promise.all(
+    names.map(async (name) => {
+      const first = parseReflogLine((await readLines(path.join(commonDir, 'logs', 'refs', 'heads', name)))[0] ?? '');
+      const from = first && /^branch: Created from (\S+)$/.exec(first.message)?.[1];
+      if (from) created.set(name, { from, time: first.time });
+    }),
+  );
+  if ([...created.values()].some((c) => c.from === 'HEAD')) {
+    const worktrees = await readdir(path.join(commonDir, 'worktrees')).catch(() => [] as string[]);
+    const headLogs = [path.join(commonDir, 'logs', 'HEAD'), ...worktrees.map((w) => path.join(commonDir, 'worktrees', w, 'logs', 'HEAD'))];
+    const checkouts = (await Promise.all(headLogs.map(readLines))).flat().map(parseReflogLine);
+    for (const [name, c] of created) {
+      if (c.from !== 'HEAD') continue;
+      const moved = checkouts.find(
+        (e) => e && Math.abs(e.time - c.time) <= 10 && e.message.endsWith(` to ${name}`) && e.message.startsWith('checkout: moving from '),
+      );
+      const left = moved?.message.slice('checkout: moving from '.length, -` to ${name}`.length);
+      c.from = left ?? '';
+    }
+  }
+  const isSha = (s: string) => /^[0-9a-f]{40}$/.test(s);
+  return new Map([...created].filter(([, c]) => c.from && !isSha(c.from)).map(([name, c]) => [name, c.from]));
+}
+
 export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
-  const [headsOut, remotesOut, headRef, headSha, worktreesOut, toplevel, remoteNames] = await Promise.all([
+  const [headsOut, remotesOut, headRef, headSha, worktreesOut, toplevel, remoteNames, commonDir] = await Promise.all([
     git.run([
       'for-each-ref',
       '--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(upstream:remotename)',
@@ -73,6 +115,7 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
     git.tryRun(['worktree', 'list', '--porcelain']),
     git.run(['rev-parse', '--show-toplevel']),
     git.run(['remote']),
+    git.run(['rev-parse', '--git-common-dir']),
   ]);
   // Branches checked out in a worktree other than this one.
   const real = (p: string) => {
@@ -106,6 +149,9 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
         ...parseTrack(track ?? ''),
       };
     });
+
+  const createdFrom = await readCreatedFrom(path.resolve(git.cwd, commonDir.trim()), locals.map((b) => b.name));
+  for (const b of locals) b.createdFrom = createdFrom.get(b.name);
 
   // Branches pushed without --set-upstream still have a remote copy: use the same-named branch on
   // origin (or the only remote) so pushed/unpushed state can be shown for them too.

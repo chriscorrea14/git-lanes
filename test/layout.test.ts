@@ -12,12 +12,14 @@ interface Spec {
   branches?: Record<string, string | Partial<Branch>>;
   head?: string;
   attach?: Record<string, string>;
+  /** Commit subjects (default: the SHA). */
+  subjects?: Record<string, string>;
 }
 
 function graph(spec: Spec): RawGraph {
   const commits: RawGraph['commits'] = {};
   const mk = (sha: string, parents: string[], date: number) =>
-    (commits[sha] = { sha, parents, author: 'a', email: 'a@x', date, subject: sha, body: '' });
+    (commits[sha] = { sha, parents, author: 'a', email: 'a@x', date, subject: spec.subjects?.[sha] ?? sha, body: '' });
   let date = 1000;
   spec.trunk.forEach((sha, i) => {
     const next = spec.trunk[i + 1];
@@ -35,7 +37,7 @@ function graph(spec: Spec): RawGraph {
     head: { branch: branches.some((b) => b.name === headBranch) || headBranch === 'main' ? headBranch : undefined, sha: headTip },
     commits,
     attach: spec.attach ?? {},
-    remotes: [],
+    remotes: ['origin'],
   };
 }
 
@@ -182,6 +184,71 @@ describe('ownership and lanes', () => {
     const l = layout({ trunk: ['m2', 'm1'], commits: { b: ['a'], a: ['m1'] }, branches: { x: 'b' }, head: 'x' });
     expect(l.lanes.find((x) => x.isHead)!.name).toBe('x');
     expect([...l.headPath]).toEqual(['b', 'a', 'm1']);
+  });
+});
+
+describe('which branch was branched off which', () => {
+  // `base` moved on after `feat` branched off it at s2, so feat has fewer commits than base.
+  const forked = (branches: Spec['branches'], subjects?: Record<string, string>): Spec => ({
+    trunk: ['m2', 'm1'],
+    commits: { b2: ['b1'], b1: ['s2'], a1: ['s2'], s2: ['s1'], s1: ['m1'] },
+    branches,
+    subjects,
+  });
+  const pushed = (tip: string, name: string) => ({ tip, upstream: `origin/${name}`, upstreamRemote: 'origin', upstreamSha: tip });
+  const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!.commits;
+
+  it('without evidence, gives the shared history to the branch with fewer commits', () => {
+    const l = layout(forked({ base: 'b2', feat: 'a1' }));
+    expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
+    expect(laneOf(l, 'base')).toEqual(['b2', 'b1']);
+  });
+
+  it("gives it to the branch whose remote copy has it, when the other's doesn't", () => {
+    const l = layout(forked({ base: pushed('b2', 'base'), feat: 'a1' }));
+    expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2', 's1']);
+    expect(laneOf(l, 'feat')).toEqual(['a1']);
+    expect(edgeKinds(l)).toEqual(['a1->s2:fork', 's1->m1:fork']);
+  });
+
+  it('falls back to the upstream when both remote copies have it', () => {
+    const both = { base: pushed('b2', 'base'), feat: pushed('a1', 'feat') };
+    expect(laneOf(layout(forked(both)), 'feat')).toEqual(['a1', 's2', 's1']);
+    const tracking = { base: pushed('b2', 'base'), feat: { tip: 'a1', upstream: 'origin/base', upstreamRemote: 'origin', upstreamSha: 'b2' } };
+    expect(laneOf(layout(forked(tracking)), 'feat')).toEqual(['a1']);
+  });
+
+  it('uses merge messages naming the branch they were made on', () => {
+    const l = layout(forked({ base: 'b2', feat: 'a1' }, { s2: "Merge branch 'other' of https://example.com/repo into base" }));
+    expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2', 's1']);
+    expect(laneOf(l, 'feat')).toEqual(['a1']);
+  });
+
+  it('uses the reflog: what the branch was created from', () => {
+    const l = layout(forked({ base: 'b2', feat: { tip: 'a1', createdFrom: 'origin/base' } }));
+    expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2', 's1']);
+    expect(laneOf(l, 'feat')).toEqual(['a1']);
+  });
+
+  it('trusts merge messages over the reflog', () => {
+    const l = layout(forked({ base: 'b2', feat: { tip: 'a1', createdFrom: 'base' } }, { s2: "Merge branch 'other' into feat" }));
+    expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
+  });
+
+  it('trusts the remote copy over merge messages', () => {
+    const l = layout(forked({ base: 'b2', feat: pushed('a1', 'feat') }, { s2: "Merge branch 'other' into 'base'" }));
+    expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
+  });
+
+  it('keeps lanes for a stack base below the fork and a branch stacked on the forked one', () => {
+    const spec = forked({ base: pushed('b2', 'base'), feat: 'a1', low: 's1', top: 'c1' });
+    spec.commits = { ...spec.commits, c1: ['a1'] };
+    const l = layout(spec);
+    expect(laneOf(l, 'low')).toEqual(['s1']);
+    expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2']);
+    expect(laneOf(l, 'feat')).toEqual(['a1']);
+    expect(laneOf(l, 'top')).toEqual(['c1']);
+    expect(edgeKinds(l)).toEqual(['a1->s2:fork', 'c1->a1:fork', 's1->m1:fork', 's2->s1:fork']);
   });
 });
 
