@@ -273,6 +273,25 @@ describe("commits merged in from a branch's own history", () => {
     expect(edgeKinds(l)).toEqual(['c1->x1:fork', 'g1->c3:fork', 'x1->m1:fork', 'x2->c3:merge']);
   });
 
+  it('puts a side chain that branches fork off next to its branch, before them, not packed at the end', () => {
+    const spec = pulled(PULL, { X: 'x3', G: 'g1', H: 'h1' });
+    spec.commits = { ...spec.commits, h1: ['c2'] };
+    const l = layout(spec);
+    const col = (top: string) => l.lanes.find((x) => x.commits[0] === top)!.column;
+    expect([col('x3'), col('c3'), col('g1'), col('h1')]).toEqual([1, 2, 3, 4]);
+  });
+
+  it('keeps branches next to their side chain when that chain also merged its branch back in', () => {
+    // The side chain is X's child (X merged it) and also merged X (c2), which loops the lane tree.
+    // K, an unrelated branch, has a tip date between X's and G's: G cut loose from X would go after it.
+    const spec = pulled(PULL, { X: 'x3', G: 'g1', K: 'k1' });
+    spec.commits = { x3: ['x2'], x2: ['x1', 'c3'], k1: ['m1'], g1: ['c3'], c3: ['c2'], c2: ['c1', 'x1'], c1: ['x1'], x1: ['m1'] };
+    spec.subjects = { ...spec.subjects, c2: PULL };
+    const l = layout(spec);
+    const col = (top: string) => l.lanes.find((x) => x.commits[0] === top)!.column;
+    expect([col('x3'), col('c3'), col('g1'), col('k1')]).toEqual([1, 2, 3, 4]);
+  });
+
   it('reads the unquoted "Merge X into Y" form too', () => {
     expect(laneOf(layout(pulled('Merge X into the main merge')), 'G')).toEqual(['g1']);
   });

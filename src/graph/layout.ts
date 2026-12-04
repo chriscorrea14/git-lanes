@@ -327,6 +327,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
 
   // --- Lane order: depth-first clusters so related lanes sit side by side. ---
   const parentLane = new Map<number, number>();
+  /** Lanes whose parent only comes from having been merged by it (the weakest link to cut). */
+  const parentByMerge = new Set<number>();
   for (const lane of lanes.slice(1)) {
     const bottom = lane.commits[lane.commits.length - 1];
     const fork = edges.find((e) => e.from === bottom && e.kind === 'fork');
@@ -335,21 +337,27 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     if (mergedInto.has(lane.index)) parent = mergedInto.get(lane.index)!;
     else if (forkOwner === 0) {
       const mergeEdge = edges.find((e) => e.kind === 'merge' && owner.get(e.to) === lane.index && owner.get(e.from) !== 0);
-      if (mergeEdge) parent = owner.get(mergeEdge.from)!;
+      if (mergeEdge) {
+        parent = owner.get(mergeEdge.from)!;
+        parentByMerge.add(lane.index);
+      }
     }
     parentLane.set(lane.index, parent);
   }
-  // Break cycles (criss-cross merges) by re-rooting at trunk.
+  // Break cycles (criss-cross merges, or a side chain that merged its own branch back in) by
+  // re-rooting a lane in the cycle at trunk, preferring a link that only came from a merge. Lanes
+  // hanging below the cycle keep their parents.
   for (const lane of lanes.slice(1)) {
-    const seen = new Set<number>([lane.index]);
-    let p = parentLane.get(lane.index)!;
-    while (p !== 0) {
-      if (seen.has(p)) {
-        parentLane.set(lane.index, 0);
-        break;
+    for (;;) {
+      const path: number[] = [];
+      let p = lane.index;
+      while (p !== 0 && !path.includes(p)) {
+        path.push(p);
+        p = parentLane.get(p)!;
       }
-      seen.add(p);
-      p = parentLane.get(p)!;
+      if (p === 0) break;
+      const cycle = path.slice(path.indexOf(p));
+      parentLane.set(cycle.find((x) => parentByMerge.has(x)) ?? cycle[0], 0);
     }
   }
   const tipDate = (l: Lane) => raw.commits[l.commits[0]]?.date ?? 0;
@@ -363,6 +371,16 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   for (const list of siblings.values()) {
     list.sort((a, b) => tipDate(lanes[b]) - tipDate(lanes[a]) || a - b);
   }
+  // Side chains that branches are built on: they keep their place in the cluster order, so the
+  // branches forking off them sit beside them rather than across everything packed before them.
+  const holdsBranches = new Set<number>();
+  const markHolders = (idx: number): boolean => {
+    let holds = false;
+    for (const c of siblings.get(idx) ?? []) holds = (markHolders(c) || lanes[c].kind !== 'merged') || holds;
+    if (holds && lanes[idx].kind === 'merged') holdsBranches.add(idx);
+    return holds;
+  };
+  markHolders(0);
   const buildOrder = () => {
     const out: number[] = [];
     const visit = (idx: number) => {
@@ -407,7 +425,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   }
 
   // --- Columns: named lanes get their own column in cluster order. Merged side-chains are packed
-  // into shared columns at the end of their cluster wherever their rows don't overlap. ---
+  // into shared columns at the end of their cluster wherever their rows don't overlap, unless
+  // branches are built on them. ---
   const reach = new Map<number, number>(); // lowest row each lane's edges run down to
   for (const e of edges) {
     const l = owner.get(e.from)!;
@@ -417,12 +436,14 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     rawRow.get(l.commits[0])! - 1, // the merge curve arrives in the row above the tip
     Math.max(rawRow.get(l.commits.at(-1)!)!, reach.get(l.index) ?? 0),
   ];
-  /** Columns for a given lane order (merged side-chains packed at the end of their cluster). */
-  const assignColumns = (order: number[]) => {
+  /**
+   * Columns for a given lane order. Merged side-chains are packed together at the end of their
+   * cluster, or with `packFirst` right after the cluster's top lane.
+   */
+  const assignColumns = (order: number[], packFirst = false) => {
     const col = new Map<number, number>();
     let next = 0;
-    let pending: Lane[] = [];
-    const flush = () => {
+    const pack = (pending: Lane[]) => {
       const cols: [number, number][][] = [];
       for (const l of pending.map((l) => ({ l, occ: occupancy(l) })).sort((a, b) => a.occ[0] - b.occ[0])) {
         const [top, bottom] = l.occ;
@@ -432,15 +453,19 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
         col.set(l.l.index, next + c);
       }
       next += cols.length;
-      pending = [];
     };
+    const clusters: number[][] = [];
     for (const idx of order) {
-      const l = lanes[idx];
-      if (idx !== 0 && parentLane.get(idx) === 0) flush(); // a new top-level cluster starts
-      if (l.kind === 'merged') pending.push(l);
-      else col.set(idx, next++);
+      if (idx === 0 || parentLane.get(idx) === 0) clusters.push([]); // a new top-level cluster starts
+      clusters[clusters.length - 1].push(idx);
     }
-    flush();
+    for (const [top, ...rest] of clusters) {
+      const packed = rest.filter((i) => lanes[i].kind === 'merged' && !holdsBranches.has(i));
+      col.set(top, next++);
+      if (packFirst) pack(packed.map((i) => lanes[i]));
+      for (const i of rest) if (!packed.includes(i)) col.set(i, next++);
+      if (!packFirst) pack(packed.map((i) => lanes[i]));
+    }
     return { col, count: next };
   };
 
@@ -490,7 +515,11 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     }
     if (!improved) break;
   }
-  const { col: finalColumns, count: nextColumn } = assignColumns(order);
+  // Packed side-chains go after their cluster's branches, or right after its top lane if that
+  // crosses fewer lines (their merge lines then don't cross the branches).
+  const packedLast = assignColumns(order);
+  const packedFirst = assignColumns(order, true);
+  const { col: finalColumns, count: nextColumn } = crossings(packedFirst.col) < crossings(packedLast.col) ? packedFirst : packedLast;
   for (const [idx, c] of finalColumns) lanes[idx].column = c;
 
   // Renumber lanes left to right.
