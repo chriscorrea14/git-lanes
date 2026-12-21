@@ -8,7 +8,7 @@ import { searchCommits } from '../../src/graph/search';
 import { otherUpstream } from '../../src/graph/upstream';
 import { draggableLane, invalidReason, invalidTargets } from '../../src/rebase/plan';
 import type { MergedInfo } from '../../src/git/merged';
-import type { RawGraph } from '../../src/types';
+import type { Branch, RawGraph } from '../../src/types';
 
 declare function acquireVsCodeApi(): { postMessage(m: WebviewMessage): void };
 const vscode = acquireVsCodeApi();
@@ -22,6 +22,8 @@ const HEADER_MIN = 40;
 const HEADER_MAX = 400;
 /** Lane names are rotated by this much; it decides how much name fits in the header height. */
 const LABEL_ANGLE = 50;
+/** How far the "= other branch" line sits above the lane name it belongs to. */
+const SAME_TIP_OFFSET = 11;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 interface State {
@@ -385,6 +387,20 @@ function renderChrome() {
   banner.append(scm);
 }
 
+/** A branch's header text: name, worktree marker, ahead/behind. */
+function branchLabel(b: Branch, layout: Layout): string {
+  let label = b.name;
+  if (b.worktree) label += ' ⎇';
+  if (b.upstream && b.ahead + b.behind > 0) {
+    const diverged = b.ahead > 0 && b.behind > 0 && !(b.upstreamSha && layout.nodeBySha.has(b.upstreamSha));
+    // Counts against another branch (e.g. the one this was created from) say so.
+    const tracks = otherUpstream(b);
+    const vs = tracks ? ` vs ${tracks}` : '';
+    label += diverged ? ` (diverged ↑${b.ahead} ↓${b.behind}${vs})` : ` ↑${b.ahead} ↓${b.behind}${vs}`;
+  }
+  return label;
+}
+
 function render() {
   renderChrome();
   const layout = state.layout;
@@ -414,17 +430,8 @@ function render() {
     h.style.left = `${laneX(lane.column) - 6}px`;
     if (lane.kind !== 'merged') h.style.color = laneColor(lane.index, lane.kind);
     const b = lane.branch;
-    let label = lane.name ?? 'merged';
-    if (lane.isHead) label = `● ${label}`;
-    if (b?.worktree) label += ' ⎇';
-    // Counts against another branch (e.g. the one this was created from) say so.
     const tracks = b && otherUpstream(b);
-    if (b?.upstream && b.ahead + b.behind > 0) {
-      const diverged = b.ahead > 0 && b.behind > 0 && !(b.upstreamSha && layout.nodeBySha.has(b.upstreamSha));
-      const vs = tracks ? ` vs ${tracks}` : '';
-      label += diverged ? ` (diverged ↑${b.ahead} ↓${b.behind}${vs})` : ` ↑${b.ahead} ↓${b.behind}${vs}`;
-    }
-    h.textContent = label;
+    h.textContent = `${lane.isHead ? '● ' : ''}${b ? branchLabel(b, layout) : lane.name ?? 'merged'}`;
     const mergedHere = lane.kind === 'branch' ? mergedInfo(lane.name) : undefined;
     if (mergedHere) {
       const check = document.createElement('span');
@@ -441,10 +448,23 @@ function render() {
           : `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}`
         : lane.kind === 'branch' && 'not on any remote yet (all commits unpushed)',
       b?.worktree && `checked out in worktree ${b.worktree}`,
+      lane.sameTip.length && `same commit: ${lane.sameTip.join(', ')}`,
     ]
       .filter(Boolean)
       .join('\n');
     headers.appendChild(h);
+    if (lane.sameTip.length) {
+      // A second line above the name, for the other branches on this commit.
+      const same = document.createElement('div');
+      same.className = `lane-header same-tip${onHead ? '' : ' off'}`;
+      same.style.left = `${laneX(lane.column) - 6 - SAME_TIP_OFFSET * Math.sin((LABEL_ANGLE * Math.PI) / 180)}px`;
+      same.style.bottom = `${4 + SAME_TIP_OFFSET * Math.cos((LABEL_ANGLE * Math.PI) / 180)}px`;
+      same.style.color = h.style.color;
+      const others = lane.sameTip.map((name) => raw.branches.find((x) => x.name === name)!);
+      same.textContent = `= ${others.map((o) => branchLabel(o, layout)).join(', ')}`;
+      same.title = `${lane.sameTip.join(', ')}\n${others.length === 1 ? 'points' : 'point'} at the same commit as ${lane.name}`;
+      headers.appendChild(same);
+    }
   }
   const handle = document.createElement('div');
   handle.className = 'header-resize';

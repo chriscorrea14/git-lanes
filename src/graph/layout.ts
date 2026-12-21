@@ -1,4 +1,5 @@
 import type { Branch, RawGraph } from '../types';
+import { otherUpstream } from './upstream';
 
 export type Alignment = 'top' | 'forkPoint';
 
@@ -8,6 +9,8 @@ export interface Lane {
   /** Branch name; undefined for merged sub-lanes. */
   name?: string;
   branch?: Branch;
+  /** Other local branches pointing at the same commit as this lane's branch. */
+  sameTip: string[];
   /** Commits owned by this lane, newest first (a single first-parent chain). */
   commits: string[];
   isHead: boolean;
@@ -185,7 +188,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
 
   // --- Ownership: each lane is one first-parent chain. ---
   const lanes: Lane[] = [
-    { index: 0, kind: 'trunk', name: raw.trunk.name, branch: raw.trunk, commits: [...raw.trunk.commits], isHead: false, column: 0 },
+    { index: 0, kind: 'trunk', name: raw.trunk.name, branch: raw.trunk, sameTip: [], commits: [...raw.trunk.commits], isHead: false, column: 0 },
   ];
   const owner = new Map<string, number>();
   raw.trunk.commits.forEach((sha) => owner.set(sha, 0));
@@ -194,8 +197,17 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const ordered = [...raw.branches].sort(
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
-  const reserved = reservedForBases(raw, isBranchCommit);
-  const sideHome = ownSideChains(raw, isBranchCommit);
+  // Branches pointing at the same commit share a lane. It's named after the checked-out one, else
+  // one pushed under its own name, else the first by name.
+  const byTip = new Map<string, Branch[]>();
+  for (const b of raw.branches) byTip.set(b.tip, [...(byTip.get(b.tip) ?? []), b]);
+  const rank = (b: Branch) => (b.detached ? 3 : b.name === raw.head.branch ? 0 : b.upstream && !otherUpstream(b) ? 1 : 2);
+  for (const list of byTip.values()) list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+  const laneNameOf = new Map(raw.branches.map((b) => [b.name, byTip.get(b.tip)![0].name]));
+  const byLaneName = (m: Map<string, string>) => new Map([...m].map(([sha, name]) => [sha, laneNameOf.get(name) ?? name]));
+
+  const reserved = byLaneName(reservedForBases(raw, isBranchCommit));
+  const sideHome = byLaneName(ownSideChains(raw, isBranchCommit));
   const claimedBranches = new Set<string>();
   /** The branch whose history a lane holds: its own name, or for a side chain, the branch it came from. */
   const laneHome = new Map<Lane, string | undefined>();
@@ -218,14 +230,16 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       sha = raw.commits[sha].parents[0];
     }
   };
-  for (const b of ordered) {
+  for (const { tip } of ordered) {
+    const [b, ...others] = byTip.get(tip)!;
     claimedBranches.add(b.name);
-    if (!isBranchCommit(b.tip) || owner.has(b.tip)) continue;
+    if (!isBranchCommit(tip) || owner.has(tip)) continue;
     const lane: Lane = {
       index: lanes.length,
       kind: b.detached ? 'detached' : 'branch',
       name: b.name,
       branch: b,
+      sameTip: others.filter((o) => !o.detached).map((o) => o.name),
       commits: [],
       isHead: false,
       column: 0,
@@ -295,7 +309,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
           delete foldedMerges[sha];
           const home = sideHome.get(p);
           const colorLane = home ? lanes.find((l) => l.name === home)?.index : undefined;
-          const lane: Lane = { index: lanes.length, kind: 'merged', commits: [], isHead: false, column: 0, colorLane };
+          const lane: Lane = { index: lanes.length, kind: 'merged', sameTip: [], commits: [], isHead: false, column: 0, colorLane };
           lanes.push(lane);
           laneHome.set(lane, home);
           mergedInto.set(lane.index, i);

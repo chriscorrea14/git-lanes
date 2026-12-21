@@ -90,6 +90,7 @@ export function planRebase(raw: RawGraph, layout: Layout, lane: number, target: 
   if (b.worktree) {
     warnings.push(`${b.name} is checked out in the worktree ${b.worktree}; the rebase runs there. If it stops on a conflict, resolve it in that worktree.`);
   } else if (raw.head.branch !== b.name) warnings.push(`This will check out ${b.name}.`);
+  if (l.sameTip.length) warnings.push(`Only ${b.name} moves; ${l.sameTip.join(', ')} will stay on the current commit.`);
   if (ctx.dirty) warnings.push('Uncommitted changes will be stashed and re-applied (--autostash).');
   if (l.commits.some((s) => raw.commits[s].parents.length > 1)) {
     warnings.push('Merge commits in the branch will be flattened.');

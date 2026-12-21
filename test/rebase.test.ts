@@ -67,6 +67,15 @@ describe('planRebase', () => {
     expect(plan.warnings.join('\n')).toMatch(/stacked.*feat\/y/);
   });
 
+  it('says a branch at the same commit stays behind', async () => {
+    const s = setup();
+    repo.sh('branch', 'feat/x-copy', 'feat/x');
+    const { raw, layout } = await load();
+    const plan = planRebase(raw, layout, draggableLane(layout, s.b)!, s.m3, { dirty: false });
+    expect(plan.branch).toBe('feat/x');
+    expect(plan.warnings).toContain('Only feat/x moves; feat/x-copy will stay on the current commit.');
+  });
+
   it('uses parent branch tip as upstream for stacked branches', async () => {
     const s = setup();
     const { raw, layout } = await load();

@@ -187,6 +187,44 @@ describe('ownership and lanes', () => {
   });
 });
 
+describe('branches pointing at the same commit', () => {
+  const spec = (branches: Spec['branches'], head?: string): Spec => ({
+    trunk: ['m2', 'm1'],
+    commits: { b: ['a'], a: ['m1'] },
+    branches,
+    head,
+  });
+  const own = (name: string) => ({ tip: 'b', upstream: `origin/${name}`, upstreamRemote: 'origin', upstreamSha: 'b' });
+
+  it('share one lane, which lists the others', () => {
+    const l = layout(spec({ x: 'b', y: 'b', z: 'a' }));
+    const lane = l.lanes.find((x) => x.name === 'x')!;
+    expect(lane.sameTip).toEqual(['y']);
+    expect(l.lanes.find((x) => x.name === 'z')!.sameTip).toEqual([]);
+    expect(laneNames(l)).not.toContain('y');
+  });
+
+  it('name the lane after the checked-out branch, marking it as HEAD', () => {
+    const l = layout(spec({ x: 'b', y: own('y'), z: 'b' }, 'z'));
+    expect(l.lanes[1]).toMatchObject({ name: 'z', isHead: true, sameTip: ['y', 'x'] });
+  });
+
+  it('otherwise prefer the one pushed under its own name', () => {
+    expect(layout(spec({ x: 'b', y: own('y') })).lanes[1]).toMatchObject({ name: 'y', sameTip: ['x'] });
+  });
+
+  it("keep a side chain's colour whichever of them names the lane", () => {
+    const l = layout({
+      trunk: ['m1'],
+      commits: { x3: ['x2'], x2: ['x1', 'c2'], c2: ['c1'], c1: ['x1'], x1: ['m1'] },
+      branches: { X: 'x3', other: 'x3' },
+      head: 'other',
+      subjects: { x2: "Merge branch 'X' of https://example.com/repo into X" },
+    });
+    expect(l.lanes.find((x) => x.commits[0] === 'c2')!.colorLane).toBe(l.lanes.findIndex((x) => x.name === 'other'));
+  });
+});
+
 describe('which branch was branched off which', () => {
   // `base` moved on after `feat` branched off it at s2, so feat has fewer commits than base.
   const forked = (branches: Spec['branches'], subjects?: Record<string, string>): Spec => ({
