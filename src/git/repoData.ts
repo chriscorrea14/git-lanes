@@ -2,6 +2,7 @@ import { realpathSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { Branch, Commit, RawGraph } from '../types';
+import { otherUpstream } from '../graph/upstream';
 import type { Git } from './gitCli';
 
 const COMMIT_FORMAT = '%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x1e';
@@ -74,15 +75,18 @@ const readLines = async (file: string) => (await readFile(file, 'utf8').catch(()
  * What each branch was created from, per its reflog's first entry ("branch: Created from X").
  * `git checkout -b` records X as HEAD; then the checkout logged in a HEAD log (this checkout's or a
  * worktree's) at that moment names the branch it came from. Missing when the reflog doesn't say:
- * expired, or created from a bare commit.
+ * expired, or created from a bare commit. `unmoved` are the branches with no entry since then.
  */
-export async function readCreatedFrom(commonDir: string, names: string[]): Promise<Map<string, string>> {
+export async function readCreation(commonDir: string, names: string[]): Promise<{ createdFrom: Map<string, string>; unmoved: Set<string> }> {
   const created = new Map<string, { from: string; time: number }>();
+  const unmoved = new Set<string>();
   await Promise.all(
     names.map(async (name) => {
-      const first = parseReflogLine((await readLines(path.join(commonDir, 'logs', 'refs', 'heads', name)))[0] ?? '');
+      const lines = await readLines(path.join(commonDir, 'logs', 'refs', 'heads', name));
+      const first = parseReflogLine(lines[0] ?? '');
       const from = first && /^branch: Created from (\S+)$/.exec(first.message)?.[1];
       if (from) created.set(name, { from, time: first.time });
+      if (from && lines.length === 1) unmoved.add(name);
     }),
   );
   if ([...created.values()].some((c) => c.from === 'HEAD')) {
@@ -99,7 +103,8 @@ export async function readCreatedFrom(commonDir: string, names: string[]): Promi
     }
   }
   const isSha = (s: string) => /^[0-9a-f]{40}$/.test(s);
-  return new Map([...created].filter(([, c]) => c.from && !isSha(c.from)).map(([name, c]) => [name, c.from]));
+  const createdFrom = new Map([...created].filter(([, c]) => c.from && !isSha(c.from)).map(([name, c]) => [name, c.from]));
+  return { createdFrom, unmoved };
 }
 
 export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
@@ -150,7 +155,7 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
       };
     });
 
-  const createdFrom = await readCreatedFrom(path.resolve(git.cwd, commonDir.trim()), locals.map((b) => b.name));
+  const { createdFrom, unmoved } = await readCreation(path.resolve(git.cwd, commonDir.trim()), locals.map((b) => b.name));
   for (const b of locals) b.createdFrom = createdFrom.get(b.name);
 
   // Branches pushed without --set-upstream still have a remote copy: use the same-named branch on
@@ -167,6 +172,9 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
         Object.assign(b, { upstream: ref, upstreamRemote: defaultRemote, upstreamSha: remoteShas.get(ref), untracked: true, ahead, behind });
       }),
   );
+
+  // Commits pushed under a branch's own name are its own, e.g. a colleague's branch checked out here.
+  for (const b of locals) if (unmoved.has(b.name) && (!b.upstream || otherUpstream(b))) b.noCommits = true;
 
   const head = { branch: headRef?.trim() || undefined, sha: headSha.trim() };
   const trunkName = await detectTrunk(git, new Set(locals.map((b) => b.name)), opts.trunk);

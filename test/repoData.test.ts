@@ -148,6 +148,21 @@ describe('loadRepo', () => {
     expect(from).toEqual({ base: 'main', feat: 'base', other: 'base', 'from-sha': undefined });
   });
 
+  it('flags branches that have had no commit since they were created', async () => {
+    repo = new TestRepo();
+    repo.commit('m1');
+    repo.checkout('-b', 'dev');
+    repo.commit('d1');
+    repo.sh('branch', 'new');
+    repo.sh('branch', 'pushed');
+    repo.sh('remote', 'add', 'origin', '/nonexistent');
+    repo.sh('update-ref', 'refs/remotes/origin/pushed', repo.rev('pushed'));
+    repo.commit('d2');
+    repo.checkout('main');
+    const raw = await loadRepo(repo.git, { trunkCommits: 50 });
+    expect(raw.branches.filter((b) => b.noCommits).map((b) => b.name)).toEqual(['new']);
+  });
+
   it('parses worktree list output', () => {
     const out = 'worktree /a\nHEAD 1\nbranch refs/heads/main\n\nworktree /b\nHEAD 2\ndetached\n\nworktree /c\nHEAD 3\nbranch refs/heads/x/y\n';
     expect([...parseWorktrees(out)]).toEqual([

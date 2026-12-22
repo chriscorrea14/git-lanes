@@ -30,6 +30,8 @@ export interface Branch {
   worktree?: string;
   /** What the branch was created from, per its reflog (a branch or remote-branch name), if it says. */
   createdFrom?: string;
+  /** Nothing has been committed on it since it was created (per its reflog), nor pushed under its name. */
+  noCommits?: boolean;
 }
 
 export interface RawGraph {

@@ -13,6 +13,8 @@ export interface Lane {
   sameTip: string[];
   /** Commits owned by this lane, newest first (a single first-parent chain). */
   commits: string[];
+  /** For a branch with no commits of its own yet (`commits` is empty): the commit it points at, on another lane. */
+  startsAt?: string;
   isHead: boolean;
   /** Horizontal position. Merged side-chains may share a column. */
   column: number;
@@ -198,10 +200,10 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
   // Branches pointing at the same commit share a lane. It's named after the checked-out one, else
-  // one pushed under its own name, else the first by name.
+  // one pushed under its own name, else the first by name (ones with commits of their own first).
   const byTip = new Map<string, Branch[]>();
   for (const b of raw.branches) byTip.set(b.tip, [...(byTip.get(b.tip) ?? []), b]);
-  const rank = (b: Branch) => (b.detached ? 3 : b.name === raw.head.branch ? 0 : b.upstream && !otherUpstream(b) ? 1 : 2);
+  const rank = (b: Branch) => (b.detached ? 4 : b.name === raw.head.branch ? 0 : b.noCommits ? 3 : b.upstream && !otherUpstream(b) ? 1 : 2);
   for (const list of byTip.values()) list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const laneNameOf = new Map(raw.branches.map((b) => [b.name, byTip.get(b.tip)![0].name]));
   const byLaneName = (m: Map<string, string>) => new Map([...m].map(([sha, name]) => [sha, laneNameOf.get(name) ?? name]));
@@ -246,7 +248,11 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     };
     lanes.push(lane);
     laneHome.set(lane, b.name);
-    claimChain(b.tip, lane, true);
+    if (byTip.get(tip)!.every((x) => x.noCommits)) {
+      // Just created: its commits were made on some other branch. It only takes them if none has them.
+      stopped.push([lane, tip]);
+      forkedOff.add(tip);
+    } else claimChain(tip, lane, true);
   }
   /** Lanes that left commits for another branch carry on with any that branch didn't take. */
   const resumeStopped = (keepSideChains: boolean) => {
@@ -321,6 +327,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   do addSideLanes();
   while (resumeStopped(false));
 
+  for (const lane of lanes) if (!lane.commits.length && lane.branch) lane.startsAt = lane.branch.tip;
+
   // --- Edges. ---
   const resolve = (sha: string): string | undefined =>
     owner.has(sha) ? sha : raw.attach[sha] && owner.has(raw.attach[sha]) ? raw.attach[sha] : undefined;
@@ -346,7 +354,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   for (const lane of lanes.slice(1)) {
     const bottom = lane.commits[lane.commits.length - 1];
     const fork = edges.find((e) => e.from === bottom && e.kind === 'fork');
-    const forkOwner = fork ? owner.get(fork.to)! : 0;
+    const forkOwner = lane.startsAt ? owner.get(lane.startsAt)! : fork ? owner.get(fork.to)! : 0;
     let parent = forkOwner;
     if (mergedInto.has(lane.index)) parent = mergedInto.get(lane.index)!;
     else if (forkOwner === 0) {
@@ -374,7 +382,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       parentLane.set(cycle.find((x) => parentByMerge.has(x)) ?? cycle[0], 0);
     }
   }
-  const tipDate = (l: Lane) => raw.commits[l.commits[0]]?.date ?? 0;
+  const tipDate = (l: Lane) => raw.commits[l.commits[0] ?? l.startsAt!]?.date ?? 0;
   // Children of each lane in the cluster tree, newest tip first. Their order is refined below to
   // avoid crossing lines; ties keep this order.
   const siblings = new Map<number, number[]>();
@@ -446,10 +454,14 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     const l = owner.get(e.from)!;
     reach.set(l, Math.max(reach.get(l) ?? 0, rawRow.get(e.to)! - 1));
   }
-  const occupancy = (l: Lane): [number, number] => [
-    rawRow.get(l.commits[0])! - 1, // the merge curve arrives in the row above the tip
-    Math.max(rawRow.get(l.commits.at(-1)!)!, reach.get(l.index) ?? 0),
-  ];
+  const occupancy = (l: Lane): [number, number] => {
+    // An empty lane is just a marker in the row above its commit.
+    if (l.startsAt) return [rawRow.get(l.startsAt)! - 2, rawRow.get(l.startsAt)! - 1];
+    return [
+      rawRow.get(l.commits[0])! - 1, // the merge curve arrives in the row above the tip
+      Math.max(rawRow.get(l.commits.at(-1)!)!, reach.get(l.index) ?? 0),
+    ];
+  };
   /**
    * Columns for a given lane order. Merged side-chains are packed together at the end of their
    * cluster, or with `packFirst` right after the cluster's top lane.
@@ -488,6 +500,9 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const crossEdges = edges
     .filter((e) => owner.get(e.from) !== owner.get(e.to))
     .map((e) => ({ from: owner.get(e.from)!, to: owner.get(e.to)!, y: rawRow.get(e.to)! - 0.5 }));
+  for (const l of lanes) {
+    if (l.startsAt) crossEdges.push({ from: l.index, to: owner.get(l.startsAt)!, y: rawRow.get(l.startsAt)! - 0.5 });
+  }
   const spans = new Map<number, [number, number]>(
     lanes.map((l) => {
       const [top, bottom] = occupancy(l);

@@ -54,6 +54,8 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
   is comes from, in order: whose remote copy has the shared commits, an upstream naming the other
   branch, merges in the shared history made "into" one of them, and what the reflog says the branch
   was created from. With no evidence, the branch with fewer commits gets it.
+- A branch you just created on another branch's commit has no commits of its own yet: it's a short
+  capped stub off that commit until its first commit.
 - Branches pointing at the same commit share a lane, named after the checked-out one if it's among
   them; the others are written beside it as `= other-branch`.
 - Commits a merge brought in from a branch's own history (a `git pull` merge, "Merge branch 'x' of

@@ -446,7 +446,8 @@ function render() {
         ? tracks
           ? `upstream: ${b.upstream}, another branch (↑↓ compare with it)`
           : `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}`
-        : lane.kind === 'branch' && 'not on any remote yet (all commits unpushed)',
+        : lane.kind === 'branch' && !lane.startsAt && 'not on any remote yet (all commits unpushed)',
+      lane.startsAt && `no commits of its own yet; starts at ${lane.startsAt.slice(0, 10)}`,
       b?.worktree && `checked out in worktree ${b.worktree}`,
       lane.sameTip.length && `same commit: ${lane.sameTip.join(', ')}`,
     ]
@@ -554,15 +555,28 @@ function render() {
     if (n.sha === raw.head.sha) el('circle', { r: 2, class: 'head-dot' }, g);
   }
 
+  // Branches with no commits yet: a capped stub where their first commit would go.
+  for (const lane of layout.lanes) {
+    const at = lane.startsAt && layout.nodeBySha.get(lane.startsAt);
+    if (!at) continue;
+    const g = el('g', { class: `stub${lane.isHead ? ' on-head' : ' off'}`, 'data-sha': at.sha, stroke: colorOf(layout, lane.index) }, nodeLayer);
+    const [x1, y1, x2, y2] = [laneX(lane.column), rowY(at.row - 1), laneX(at.column), rowY(at.row)];
+    // Ends at the edge of the dot, on the stub's side.
+    const end = x2 + Math.sign(x1 - x2) * DOT_R;
+    el('path', { d: `M${x1},${y1} C${x1},${y1 + ROW_H * 0.6} ${x1},${y2} ${end},${y2}` }, g);
+    el('line', { x1: x1 - DOT_R, x2: x1 + DOT_R, y1, y2: y1 }, g);
+    el('circle', { cx: x1, cy: y1, r: LANE_W / 2, class: 'hit' }, g);
+  }
+
   // Message column: ref labels for the row, then HEAD's first-parent history (trunk subjects dimmed elsewhere).
-  const laneNames = new Set(layout.lanes.map((l) => l.name));
+  const laneNames = new Set(layout.lanes.filter((l) => !l.startsAt).map((l) => l.name));
   const byRow = new Map<number, LayoutNode[]>();
   for (const n of layout.nodes) byRow.set(n.row, [...(byRow.get(n.row) ?? []), n]);
   const msgs = el('g', { class: 'messages' }, svg);
   for (const [row, nodes] of byRow) {
     const head = nodes.find((n) => layout.headPath.has(n.sha));
     const pick = showSubjects ? head ?? nodes.find((n) => n.lane === 0) : undefined;
-    // Branches with their own lane are named in the header; everything else is labelled here.
+    // Branches with commits of their own are named in the header; everything else is labelled here.
     const labels = nodes.flatMap((n) =>
       (layout.refs[n.sha] ?? [])
         .filter((r) => r.kind !== 'branch' || !laneNames.has(r.name))
@@ -990,9 +1004,11 @@ function placePopover(anchor: Element, mouse?: Point) {
 }
 
 /** Which element the pinned popover belongs to: the commit's dot, or its line in the message column. */
-let pinnedVia: 'node' | 'msg' = 'node';
-const anchorFor = (sha: string, via: 'node' | 'msg') =>
-  (via === 'msg' && svg.querySelector(`text.msg tspan[data-sha="${sha}"]:not(.ref)`)) || svg.querySelector(`g.node[data-sha="${sha}"]`);
+let pinnedVia: 'node' | 'msg' | 'stub' = 'node';
+const anchorFor = (sha: string, via: 'node' | 'msg' | 'stub') =>
+  (via === 'msg' && svg.querySelector(`text.msg tspan[data-sha="${sha}"]:not(.ref)`)) ||
+  (via === 'stub' && svg.querySelector(`g.stub[data-sha="${sha}"]`)) ||
+  svg.querySelector(`g.node[data-sha="${sha}"]`);
 
 /** Re-places the pinned popover after the layout around it changes (details pane resized, scrolling). */
 function replacePinned() {
@@ -1085,8 +1101,8 @@ interface Drag {
   over?: string;
   /** A refused target under the pointer (explained if dropped there). */
   overRefused?: string;
-  /** Whether the press was on the commit's dot or its message-column line. */
-  via: 'node' | 'msg';
+  /** Whether the press was on the commit's dot, its message-column line, or a new branch's stub off it. */
+  via: 'node' | 'msg' | 'stub';
 }
 let drag: Drag | undefined;
 const DOUBLE_CLICK_MS = 400;
@@ -1096,8 +1112,10 @@ svg.addEventListener('pointerdown', (ev) => {
   if (ev.button !== 0 || state.busy) return;
   const sha = shaAt(ev.target);
   if (!sha || !state.layout) return;
-  const lane = draggableLane(state.layout, sha);
-  const via = (ev.target as Element).closest('text.msg') ? 'msg' : 'node';
+  const target = ev.target as Element;
+  const via = target.closest('text.msg') ? 'msg' : target.closest('.stub') ? 'stub' : 'node';
+  // A branch with no commits yet has nothing to rebase (its stub stands for another lane's commit).
+  const lane = via === 'stub' ? undefined : draggableLane(state.layout, sha);
   drag = { sha, lane: lane ?? -1, startX: ev.clientX, startY: ev.clientY, active: false, invalid: new Set(), via };
   svg.setPointerCapture(ev.pointerId);
 });

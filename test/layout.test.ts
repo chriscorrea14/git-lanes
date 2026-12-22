@@ -225,6 +225,55 @@ describe('branches pointing at the same commit', () => {
   });
 });
 
+describe('branches with no commits of their own yet', () => {
+  const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!;
+  const fresh = (tip: string) => ({ tip, noCommits: true });
+  const spec = (branches: Spec['branches'], head?: string): Spec => ({
+    trunk: ['m2', 'm1'],
+    commits: { d3: ['d2'], d2: ['d1'], d1: ['m1'] },
+    branches,
+    head,
+  });
+
+  it('get an empty lane that starts at a commit of the branch they were created on', () => {
+    const l = layout(spec({ dev: 'd3', new: fresh('d2') }, 'dev'));
+    expect(laneOf(l, 'dev').commits).toEqual(['d3', 'd2', 'd1']);
+    expect(laneOf(l, 'new')).toMatchObject({ commits: [], startsAt: 'd2' });
+    expect(laneOf(l, 'new').column).toBe(laneOf(l, 'dev').column + 1);
+    expect(edgeKinds(l)).toEqual(['d1->m1:fork']);
+  });
+
+  it('are a normal lane when nothing else has their commits', () => {
+    const l = layout(spec({ new: fresh('d2') }));
+    expect(laneOf(l, 'new').commits).toEqual(['d2', 'd1']);
+    expect(laneOf(l, 'new').startsAt).toBeUndefined();
+  });
+
+  it("can be checked out, and don't name the lane of a branch at the same commit otherwise", () => {
+    expect(laneOf(layout(spec({ dev: 'd3', new: fresh('d2') }, 'new')), 'new')).toMatchObject({ isHead: true, commits: [] });
+    expect(layout(spec({ zdev: 'd3', new: fresh('d3') })).lanes[1]).toMatchObject({ name: 'zdev', sameTip: ['new'] });
+  });
+
+  it('keep the side chain they start on shown when merged lanes are hidden', () => {
+    const l = computeLayout(
+      graph({
+        trunk: ['m1'],
+        commits: { x3: ['x2'], x2: ['x1', 'c2'], c2: ['c1'], c1: ['x1'], x1: ['m1'] },
+        branches: { X: 'x3', new: fresh('c1') },
+        subjects: { x2: "Merge branch 'X' of https://example.com/repo into X" },
+      }),
+      { alignment: 'top', hideMergedLanes: true },
+    );
+    expect(laneOf(l, 'new')).toMatchObject({ commits: [], startsAt: 'c1' });
+    expect(l.lanes.find((x) => x.commits[0] === 'c2')!.commits).toEqual(['c2', 'c1']);
+  });
+
+  it('works with every branch laid out by fork point', () => {
+    const l = layout(spec({ dev: 'd3', new: fresh('d1') }), 'forkPoint');
+    expect(laneOf(l, 'new').startsAt).toBe('d1');
+  });
+});
+
 describe('which branch was branched off which', () => {
   // `base` moved on after `feat` branched off it at s2, so feat has fewer commits than base.
   const forked = (branches: Spec['branches'], subjects?: Record<string, string>): Spec => ({

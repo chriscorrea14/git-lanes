@@ -240,8 +240,10 @@ svg.graph {
 .node {
   cursor: pointer;
 }
-.node .hit {
+.node .hit,
+.stub .hit {
   fill: transparent;
+  stroke: none;
 }
 .node .dot {
   stroke-width: 2;
@@ -280,6 +282,20 @@ svg.graph {
 }
 
 /* Current branch (HEAD's first-parent history) bright, everything else dimmed. */
+.stub {
+  fill: none;
+  stroke-width: 2;
+  cursor: pointer;
+}
+.stub.on-head {
+  stroke-width: 3;
+}
+.stub.off {
+  opacity: 0.5; /* small, so dimmed less than a whole lane */
+}
+.stub.off:hover {
+  opacity: 0.9;
+}
 .node.off,
 .edge.off,
 .lane-header.off {

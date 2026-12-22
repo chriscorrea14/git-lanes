@@ -97,6 +97,7 @@ export function planRebase(raw: RawGraph, layout: Layout, lane: number, target: 
   }
   const stacked = layout.lanes.filter((other) => {
     if (other.index === lane || other.kind === 'trunk') return false;
+    if (other.startsAt) return l.commits.includes(other.startsAt);
     const ob = other.commits.at(-1)!;
     return layout.edges.some((e) => e.from === ob && e.kind === 'fork' && l.commits.includes(e.to));
   });
