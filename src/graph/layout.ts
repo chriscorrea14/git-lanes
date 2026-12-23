@@ -139,7 +139,8 @@ function ownSideChains(raw: RawGraph, isBranchCommit: (sha: string) => boolean):
  * but backwards once the base moves on after the other branched off it. Evidence of which was
  * branched off which, strongest first: whose remote copy has the fork point, an upstream naming
  * the other branch, merges in the shared history made "into" one of them, and what the reflog
- * says the branch was created from.
+ * says the branch was created from. A commit can have several bases (each has it, and other
+ * branches came off each): it goes to the one the others came off.
  * Returns commit -> name of the branch it's reserved for.
  */
 function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
@@ -159,7 +160,9 @@ function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolea
     })
     .filter((x) => x.chain.length);
 
-  const reserved = new Map<string, string | null>();
+  type Candidate = (typeof branches)[number];
+  const bases = new Map<string, Set<Candidate>>(); // commit -> the bases that want it
+  const cameOff = new Map<Candidate, Set<Candidate>>();
   for (const [i, x] of branches.entries()) {
     for (const y of branches.slice(i + 1)) {
       const fork = x.chain.findIndex((sha) => y.set.has(sha));
@@ -175,13 +178,20 @@ function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolea
         ) ??
         prefer(names(y.b.createdFrom, x.b.name), names(x.b.createdFrom, y.b.name));
       if (!base) continue;
-      for (const sha of shared) {
-        const was = reserved.get(sha);
-        reserved.set(sha, was === undefined || was === base.b.name ? base.b.name : null);
-      }
+      const child = base === x ? y : x;
+      cameOff.set(child, (cameOff.get(child) ?? new Set()).add(base));
+      for (const sha of shared) bases.set(sha, (bases.get(sha) ?? new Set()).add(base));
     }
   }
-  return new Map([...reserved].filter((e): e is [string, string] => e[1] !== null));
+  const reserved = new Map<string, string>();
+  for (const [sha, set] of bases) {
+    const all = [...set];
+    const firsts = all.filter((x) => !all.some((y) => cameOff.get(x)?.has(y)));
+    // Several left (no telling which came first): the one with fewest commits, as without evidence.
+    const [pick] = (firsts.length ? firsts : all).sort((x, y) => x.chain.length - y.chain.length || x.b.name.localeCompare(y.b.name));
+    reserved.set(sha, pick.b.name);
+  }
+  return reserved;
 }
 
 export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {

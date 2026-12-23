@@ -327,6 +327,29 @@ describe('which branch was branched off which', () => {
     expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
   });
 
+  describe('when two pushed branches both have the shared history', () => {
+    // base and other are pushed and split at b1; feat, local only, came off base earlier, at s2.
+    const spec = (subjects?: Record<string, string>): Spec => ({
+      trunk: ['m1'],
+      commits: { b2: ['b1'], o2: ['o1'], o1: ['b1'], b1: ['s2'], a1: ['s2'], s2: ['s1'], s1: ['m1'] },
+      branches: { base: pushed('b2', 'base'), other: pushed('o2', 'other'), feat: 'a1' },
+      subjects,
+    });
+
+    it('gives it to the one the other came off', () => {
+      const l = layout(spec({ s1: "Merge branch 'x' into base" }));
+      expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2', 's1']);
+      expect(laneOf(l, 'other')).toEqual(['o2', 'o1']);
+      expect(laneOf(l, 'feat')).toEqual(['a1']);
+    });
+
+    it("gives it to one of them even if it can't tell which, not to a branch that came off both", () => {
+      const l = layout(spec());
+      expect(laneOf(l, 'feat')).toEqual(['a1']);
+      expect(laneOf(l, 'base')).toEqual(['b2', 'b1', 's2', 's1']);
+    });
+  });
+
   it('keeps lanes for a stack base below the fork and a branch stacked on the forked one', () => {
     const spec = forked({ base: pushed('b2', 'base'), feat: 'a1', low: 's1', top: 'c1' });
     spec.commits = { ...spec.commits, c1: ['a1'] };
