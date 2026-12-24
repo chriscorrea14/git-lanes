@@ -149,9 +149,6 @@ select {
 .lane-header.head {
   font-weight: 700;
 }
-.lane-header.same-tip {
-  max-width: calc(var(--label-max, 140px) - 10px);
-}
 .lane-header.merged {
   font-style: italic;
   opacity: 0.7;

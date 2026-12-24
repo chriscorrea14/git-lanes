@@ -22,8 +22,6 @@ const HEADER_MIN = 40;
 const HEADER_MAX = 400;
 /** Lane names are rotated by this much; it decides how much name fits in the header height. */
 const LABEL_ANGLE = 50;
-/** How far the "= other branch" line sits above the lane name it belongs to. */
-const SAME_TIP_OFFSET = 11;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 interface State {
@@ -421,6 +419,10 @@ function render() {
   headers.style.width = `${width}px`;
   applyHeaderHeight();
   const labelled = new Set<number>();
+  const laneOfSha = (sha: string) => {
+    const name = layout.lanes[layout.nodeBySha.get(sha)?.lane ?? 0].name;
+    return name ? ` on ${name}` : '';
+  };
   for (const lane of layout.lanes) {
     if (labelled.has(lane.column)) continue; // merged side-chains share a column and one header
     labelled.add(lane.column);
@@ -447,25 +449,12 @@ function render() {
           ? `upstream: ${b.upstream}, another branch (↑↓ compare with it)`
           : `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}`
         : lane.kind === 'branch' && !lane.startsAt && 'not on any remote yet (all commits unpushed)',
-      lane.startsAt && `no commits of its own yet; starts at ${lane.startsAt.slice(0, 10)}`,
+      lane.startsAt && `${b?.noCommits ? 'no commits of its own yet; starts' : 'points'} at ${lane.startsAt.slice(0, 10)}${laneOfSha(lane.startsAt)}`,
       b?.worktree && `checked out in worktree ${b.worktree}`,
-      lane.sameTip.length && `same commit: ${lane.sameTip.join(', ')}`,
     ]
       .filter(Boolean)
       .join('\n');
     headers.appendChild(h);
-    if (lane.sameTip.length) {
-      // A second line above the name, for the other branches on this commit.
-      const same = document.createElement('div');
-      same.className = `lane-header same-tip${onHead ? '' : ' off'}`;
-      same.style.left = `${laneX(lane.column) - 6 - SAME_TIP_OFFSET * Math.sin((LABEL_ANGLE * Math.PI) / 180)}px`;
-      same.style.bottom = `${4 + SAME_TIP_OFFSET * Math.cos((LABEL_ANGLE * Math.PI) / 180)}px`;
-      same.style.color = h.style.color;
-      const others = lane.sameTip.map((name) => raw.branches.find((x) => x.name === name)!);
-      same.textContent = `= ${others.map((o) => branchLabel(o, layout)).join(', ')}`;
-      same.title = `${lane.sameTip.join(', ')}\n${others.length === 1 ? 'points' : 'point'} at the same commit as ${lane.name}`;
-      headers.appendChild(same);
-    }
   }
   const handle = document.createElement('div');
   handle.className = 'header-resize';
@@ -541,6 +530,19 @@ function render() {
   }
 
   // Nodes.
+  // Branches with no commits on a lane of their own: a capped stub where their next commit would go.
+  const stubLayer = el('g', { class: 'stubs' }, svg);
+  for (const lane of layout.lanes) {
+    const at = lane.startsAt && layout.nodeBySha.get(lane.startsAt);
+    if (!at) continue;
+    const g = el('g', { class: `stub${lane.isHead ? ' on-head' : ' off'}`, 'data-sha': at.sha, 'data-branch': lane.name!, stroke: colorOf(layout, lane.index) }, stubLayer);
+    // Curves into its commit like any other fork.
+    const [x1, y1, x2, y2] = [laneX(lane.column), rowY(at.row - 1), laneX(at.column), rowY(at.row)];
+    el('path', { d: `M${x1},${y1} C${x1},${y1 + ROW_H * 0.6} ${x2},${y2 - ROW_H * 0.6} ${x2},${y2}` }, g);
+    el('line', { x1: x1 - DOT_R, x2: x1 + DOT_R, y1, y2: y1 }, g);
+    el('circle', { cx: x1, cy: y1, r: LANE_W / 2, class: 'hit' }, g);
+  }
+
   const nodeLayer = el('g', { class: 'nodes' }, svg);
   for (const n of layout.nodes) {
     const lane = layout.lanes[n.lane];
@@ -553,19 +555,6 @@ function render() {
     if (n.merge) el('rect', { x: -DOT_R, y: -DOT_R, width: DOT_R * 2, height: DOT_R * 2, transform: 'rotate(45)', class: 'dot', fill: color, stroke: color }, g);
     else el('circle', { r: DOT_R, class: `dot${n.unpushed ? ' unpushed' : ''}`, fill: n.unpushed ? 'var(--bg)' : color, stroke: color }, g);
     if (n.sha === raw.head.sha) el('circle', { r: 2, class: 'head-dot' }, g);
-  }
-
-  // Branches with no commits yet: a capped stub where their first commit would go.
-  for (const lane of layout.lanes) {
-    const at = lane.startsAt && layout.nodeBySha.get(lane.startsAt);
-    if (!at) continue;
-    const g = el('g', { class: `stub${lane.isHead ? ' on-head' : ' off'}`, 'data-sha': at.sha, stroke: colorOf(layout, lane.index) }, nodeLayer);
-    const [x1, y1, x2, y2] = [laneX(lane.column), rowY(at.row - 1), laneX(at.column), rowY(at.row)];
-    // Ends at the edge of the dot, on the stub's side.
-    const end = x2 + Math.sign(x1 - x2) * DOT_R;
-    el('path', { d: `M${x1},${y1} C${x1},${y1 + ROW_H * 0.6} ${x1},${y2} ${end},${y2}` }, g);
-    el('line', { x1: x1 - DOT_R, x2: x1 + DOT_R, y1, y2: y1 }, g);
-    el('circle', { cx: x1, cy: y1, r: LANE_W / 2, class: 'hit' }, g);
   }
 
   // Message column: ref labels for the row, then HEAD's first-parent history (trunk subjects dimmed elsewhere).
@@ -1004,10 +993,12 @@ function placePopover(anchor: Element, mouse?: Point) {
 }
 
 /** Which element the pinned popover belongs to: the commit's dot, or its line in the message column. */
+/** The branch of the stub that was clicked (several can share a commit). */
+let pinnedStub: string | undefined;
 let pinnedVia: 'node' | 'msg' | 'stub' = 'node';
 const anchorFor = (sha: string, via: 'node' | 'msg' | 'stub') =>
   (via === 'msg' && svg.querySelector(`text.msg tspan[data-sha="${sha}"]:not(.ref)`)) ||
-  (via === 'stub' && svg.querySelector(`g.stub[data-sha="${sha}"]`)) ||
+  (via === 'stub' && svg.querySelector(`g.stub[data-branch="${CSS.escape(pinnedStub ?? '')}"]`)) ||
   svg.querySelector(`g.node[data-sha="${sha}"]`);
 
 /** Re-places the pinned popover after the layout around it changes (details pane resized, scrolling). */
@@ -1103,10 +1094,12 @@ interface Drag {
   overRefused?: string;
   /** Whether the press was on the commit's dot, its message-column line, or a new branch's stub off it. */
   via: 'node' | 'msg' | 'stub';
+  /** The branch whose stub was pressed. */
+  stub?: string;
 }
 let drag: Drag | undefined;
 const DOUBLE_CLICK_MS = 400;
-let lastClick: { sha: string; time: number } | undefined;
+let lastClick: { sha: string; stub?: string; time: number } | undefined;
 
 svg.addEventListener('pointerdown', (ev) => {
   if (ev.button !== 0 || state.busy) return;
@@ -1116,7 +1109,7 @@ svg.addEventListener('pointerdown', (ev) => {
   const via = target.closest('text.msg') ? 'msg' : target.closest('.stub') ? 'stub' : 'node';
   // A branch with no commits yet has nothing to rebase (its stub stands for another lane's commit).
   const lane = via === 'stub' ? undefined : draggableLane(state.layout, sha);
-  drag = { sha, lane: lane ?? -1, startX: ev.clientX, startY: ev.clientY, active: false, invalid: new Set(), via };
+  drag = { sha, lane: lane ?? -1, startX: ev.clientX, startY: ev.clientY, active: false, invalid: new Set(), via, stub: target.closest('.stub')?.getAttribute('data-branch') ?? undefined };
   svg.setPointerCapture(ev.pointerId);
 });
 
@@ -1132,7 +1125,7 @@ svg.addEventListener('pointermove', (ev) => {
     ghost.textContent = `${lane.name} (${lane.commits.length} commit${lane.commits.length === 1 ? '' : 's'})`;
     ghost.classList.remove('hidden');
     for (const n of state.layout.nodes) {
-      const g = svg.querySelector(`[data-sha="${n.sha}"]`);
+      const g = svg.querySelector(`g.node[data-sha="${n.sha}"]`);
       g?.classList.toggle('drop-ok', !drag.invalid.has(n.sha));
       g?.classList.toggle('drag-src', lane.commits.includes(n.sha));
     }
@@ -1144,8 +1137,8 @@ svg.addEventListener('pointermove', (ev) => {
   const valid = over && !drag.invalid.has(over) ? over : undefined;
   drag.overRefused = over && !valid ? over : undefined;
   if (valid !== drag.over) {
-    if (drag.over) svg.querySelector(`[data-sha="${drag.over}"]`)?.classList.remove('drop-hover');
-    if (valid) svg.querySelector(`[data-sha="${valid}"]`)?.classList.add('drop-hover');
+    if (drag.over) svg.querySelector(`g.node[data-sha="${drag.over}"]`)?.classList.remove('drop-hover');
+    if (valid) svg.querySelector(`g.node[data-sha="${valid}"]`)?.classList.add('drop-hover');
     drag.over = valid;
   }
 });
@@ -1162,7 +1155,7 @@ svg.addEventListener('pointerup', (ev) => {
   }
   // Plain click.
   const prevClick = lastClick;
-  lastClick = { sha: d.sha, time: ev.timeStamp };
+  lastClick = { sha: d.sha, stub: d.stub, time: ev.timeStamp };
   if (ev.ctrlKey || ev.metaKey) {
     hidePopover(true);
     const prev = state.selection.filter((s) => s !== d.sha);
@@ -1170,10 +1163,10 @@ svg.addEventListener('pointerup', (ev) => {
     if (state.selection.includes(d.sha)) return select(prev);
     // Click order matters: [first, second]; the diff applies the first onto the second.
     select(prev.length ? [prev[prev.length - 1], d.sha] : [d.sha]);
-  } else if (prevClick && prevClick.sha === d.sha && ev.timeStamp - prevClick.time < DOUBLE_CLICK_MS) {
+  } else if (prevClick && prevClick.sha === d.sha && prevClick.stub === d.stub && ev.timeStamp - prevClick.time < DOUBLE_CLICK_MS) {
     // Double-click: check it out. The first click already selected it, so leave that open.
     lastClick = undefined;
-    send({ type: 'checkout', ref: checkoutTarget(state.raw!, state.layout!, d.sha) });
+    send({ type: 'checkout', ref: d.stub ?? checkoutTarget(state.raw!, state.layout!, d.sha) });
     return;
   } else if (state.selection.length === 1 && state.selection[0] === d.sha) {
     // Clicking the selected commit again closes its popover and details.
@@ -1183,6 +1176,7 @@ svg.addEventListener('pointerup', (ev) => {
     select([d.sha]);
     state.pinned = d.sha;
     pinnedVia = d.via;
+    pinnedStub = d.stub;
     const anchor = anchorFor(d.sha, d.via);
     if (anchor) showPopover(d.sha, anchor, true, { x: ev.clientX, y: ev.clientY });
   }

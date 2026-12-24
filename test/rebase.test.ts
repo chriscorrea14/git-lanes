@@ -82,7 +82,7 @@ describe('planRebase', () => {
     const { raw, layout } = await load();
     const plan = planRebase(raw, layout, draggableLane(layout, s.b)!, s.m3, { dirty: false });
     expect(plan.branch).toBe('feat/x');
-    expect(plan.warnings).toContain('Only feat/x moves; feat/x-copy will stay on the current commit.');
+    expect(plan.warnings.join('\n')).toMatch(/will not move: .*feat\/x-copy/);
   });
 
   it('uses parent branch tip as upstream for stacked branches', async () => {

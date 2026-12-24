@@ -9,11 +9,12 @@ export interface Lane {
   /** Branch name; undefined for merged sub-lanes. */
   name?: string;
   branch?: Branch;
-  /** Other local branches pointing at the same commit as this lane's branch. */
-  sameTip: string[];
   /** Commits owned by this lane, newest first (a single first-parent chain). */
   commits: string[];
-  /** For a branch with no commits of its own yet (`commits` is empty): the commit it points at, on another lane. */
+  /**
+   * For a branch whose commits are all on another branch's lane (`commits` is empty): the commit it
+   * points at. It has no commits yet, or shares its tip with the branch that has the lane.
+   */
   startsAt?: string;
   isHead: boolean;
   /** Horizontal position. Merged side-chains may share a column. */
@@ -200,7 +201,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
 
   // --- Ownership: each lane is one first-parent chain. ---
   const lanes: Lane[] = [
-    { index: 0, kind: 'trunk', name: raw.trunk.name, branch: raw.trunk, sameTip: [], commits: [...raw.trunk.commits], isHead: false, column: 0 },
+    { index: 0, kind: 'trunk', name: raw.trunk.name, branch: raw.trunk, commits: [...raw.trunk.commits], isHead: false, column: 0 },
   ];
   const owner = new Map<string, number>();
   raw.trunk.commits.forEach((sha) => owner.set(sha, 0));
@@ -209,11 +210,11 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const ordered = [...raw.branches].sort(
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
-  // Branches pointing at the same commit share a lane. It's named after the checked-out one, else
-  // one pushed under its own name, else the first by name (ones with commits of their own first).
+  // Of the branches pointing at the same commit, one gets the lane: one with commits of its own,
+  // then one pushed under its own name, then the checked-out one, then the first by name.
   const byTip = new Map<string, Branch[]>();
   for (const b of raw.branches) byTip.set(b.tip, [...(byTip.get(b.tip) ?? []), b]);
-  const rank = (b: Branch) => (b.detached ? 4 : b.name === raw.head.branch ? 0 : b.noCommits ? 3 : b.upstream && !otherUpstream(b) ? 1 : 2);
+  const rank = (b: Branch) => (b.detached ? 4 : b.noCommits ? 3 : b.upstream && !otherUpstream(b) ? 0 : b.name === raw.head.branch ? 1 : 2);
   for (const list of byTip.values()) list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const laneNameOf = new Map(raw.branches.map((b) => [b.name, byTip.get(b.tip)![0].name]));
   const byLaneName = (m: Map<string, string>) => new Map([...m].map(([sha, name]) => [sha, laneNameOf.get(name) ?? name]));
@@ -244,21 +245,26 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   };
   for (const { tip } of ordered) {
     const [b, ...others] = byTip.get(tip)!;
+    if (claimedBranches.has(b.name)) continue;
     claimedBranches.add(b.name);
     if (!isBranchCommit(tip) || owner.has(tip)) continue;
-    const lane: Lane = {
-      index: lanes.length,
-      kind: b.detached ? 'detached' : 'branch',
-      name: b.name,
-      branch: b,
-      sameTip: others.filter((o) => !o.detached).map((o) => o.name),
-      commits: [],
-      isHead: false,
-      column: 0,
+    const addLane = (branch: Branch): Lane => {
+      const lane: Lane = {
+        index: lanes.length,
+        kind: branch.detached ? 'detached' : 'branch',
+        name: branch.name,
+        branch,
+        commits: [],
+        isHead: false,
+        column: 0,
+      };
+      lanes.push(lane);
+      laneHome.set(lane, branch.name);
+      return lane;
     };
-    lanes.push(lane);
-    laneHome.set(lane, b.name);
-    if (byTip.get(tip)!.every((x) => x.noCommits)) {
+    const lane = addLane(b);
+    for (const o of others) if (!o.detached) addLane(o); // stay empty
+    if (b.noCommits) {
       // Just created: its commits were made on some other branch. It only takes them if none has them.
       stopped.push([lane, tip]);
       forkedOff.add(tip);
@@ -325,7 +331,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
           delete foldedMerges[sha];
           const home = sideHome.get(p);
           const colorLane = home ? lanes.find((l) => l.name === home)?.index : undefined;
-          const lane: Lane = { index: lanes.length, kind: 'merged', sameTip: [], commits: [], isHead: false, column: 0, colorLane };
+          const lane: Lane = { index: lanes.length, kind: 'merged', commits: [], isHead: false, column: 0, colorLane };
           lanes.push(lane);
           laneHome.set(lane, home);
           mergedInto.set(lane.index, i);
@@ -610,7 +616,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const minGap = opts.minGap ?? 4;
   const displayRow = new Array<number>(rowCount);
   const gaps: Gap[] = [];
-  let out = 0;
+  // An empty lane's marker goes in the row above its commit: leave room if that's a top one.
+  let out = lanes.some((l) => l.startsAt && rawRow.get(l.startsAt) === 0) ? 1 : 0;
   for (let r = 0; r < rowCount; ) {
     let end = r;
     while (end < rowCount && boring(end)) end++;

@@ -195,25 +195,34 @@ describe('branches pointing at the same commit', () => {
     head,
   });
   const own = (name: string) => ({ tip: 'b', upstream: `origin/${name}`, upstreamRemote: 'origin', upstreamSha: 'b' });
+  const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!;
 
-  it('share one lane, which lists the others', () => {
-    const l = layout(spec({ x: 'b', y: 'b', z: 'a' }));
-    const lane = l.lanes.find((x) => x.name === 'x')!;
-    expect(lane.sameTip).toEqual(['y']);
-    expect(l.lanes.find((x) => x.name === 'z')!.sameTip).toEqual([]);
-    expect(laneNames(l)).not.toContain('y');
+  it('give one the lane and the others empty lanes beside it', () => {
+    const l = layout(spec({ x: 'b', y: 'b', z: 'b' }));
+    expect(laneOf(l, 'x')).toMatchObject({ commits: ['b', 'a'], column: 1 });
+    expect(laneOf(l, 'y')).toMatchObject({ commits: [], startsAt: 'b', column: 2 });
+    expect(laneOf(l, 'z')).toMatchObject({ commits: [], startsAt: 'b', column: 3 });
   });
 
-  it('name the lane after the checked-out branch, marking it as HEAD', () => {
-    const l = layout(spec({ x: 'b', y: own('y'), z: 'b' }, 'z'));
-    expect(l.lanes[1]).toMatchObject({ name: 'z', isHead: true, sameTip: ['y', 'x'] });
+  it('give the lane to the one with commits of its own, even if another is checked out', () => {
+    const l = layout(spec({ dev: 'b', anew: { tip: 'b', noCommits: true } }, 'anew'));
+    expect(laneOf(l, 'dev')).toMatchObject({ commits: ['b', 'a'], isHead: false });
+    expect(laneOf(l, 'anew')).toMatchObject({ commits: [], isHead: true });
   });
 
-  it('otherwise prefer the one pushed under its own name', () => {
-    expect(layout(spec({ x: 'b', y: own('y') })).lanes[1]).toMatchObject({ name: 'y', sameTip: ['x'] });
+  it('then prefer one pushed under its own name, then the checked-out one', () => {
+    expect(laneOf(layout(spec({ x: 'b', y: own('y') }, 'x')), 'y').commits).toEqual(['b', 'a']);
+    expect(laneOf(layout(spec({ x: 'b', y: 'b' }, 'y')), 'y').commits).toEqual(['b', 'a']);
   });
 
-  it("keep a side chain's colour whichever of them names the lane", () => {
+  it('leave a row above the tips for the empty lane, only when there is one', () => {
+    const l = layout(spec({ x: 'b', y: 'b' }));
+    expect(at(l, 'b')[1]).toBe(1);
+    expect(at(l, 'm2')[1]).toBe(1);
+    expect(at(layout(spec({ x: 'b', y: 'a' })), 'b')[1]).toBe(0);
+  });
+
+  it("keep a side chain's colour whichever of them has the lane", () => {
     const l = layout({
       trunk: ['m1'],
       commits: { x3: ['x2'], x2: ['x1', 'c2'], c2: ['c1'], c1: ['x1'], x1: ['m1'] },
@@ -249,9 +258,8 @@ describe('branches with no commits of their own yet', () => {
     expect(laneOf(l, 'new').startsAt).toBeUndefined();
   });
 
-  it("can be checked out, and don't name the lane of a branch at the same commit otherwise", () => {
+  it('can be checked out', () => {
     expect(laneOf(layout(spec({ dev: 'd3', new: fresh('d2') }, 'new')), 'new')).toMatchObject({ isHead: true, commits: [] });
-    expect(layout(spec({ zdev: 'd3', new: fresh('d3') })).lanes[1]).toMatchObject({ name: 'zdev', sameTip: ['new'] });
   });
 
   it('keep the side chain they start on shown when merged lanes are hidden', () => {

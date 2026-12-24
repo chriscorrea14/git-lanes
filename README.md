@@ -56,8 +56,8 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
   was created from. With no evidence, the branch with fewer commits gets it.
 - A branch you just created on another branch's commit has no commits of its own yet: it's a short
   capped stub off that commit until its first commit.
-- Branches pointing at the same commit share a lane, named after the checked-out one if it's among
-  them; the others are written beside it as `= other-branch`.
+- When branches point at the same commit, one has the lane (preferably one with commits of its own)
+  and the others are stubs off its tip.
 - Commits a merge brought in from a branch's own history (a `git pull` merge, "Merge branch 'x' of
   … into x", or "Merge x into …") are drawn in that branch's colour, joined to the merge by its
   dashed line, and other branches built on them fork off them. They stay shown with merged lanes
