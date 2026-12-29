@@ -65,6 +65,11 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
 - Hollow dots are commits not yet pushed to the branch's upstream; a dashed ring marks the commit
   the upstream points at. Headers show `↑ahead ↓behind`, plus `vs <branch>` when the upstream is another
   branch (e.g. the remote branch it was created from) rather than the branch's own copy.
+- A branch that's behind its remote normally just shows `↓behind`. If another branch is built on the
+  commits it's missing, its lane runs on up to the remote's tip: dashed with small dots for what isn't
+  pulled yet, and the branch's name beside the commit it's at. If your branch isn't on the
+  remote's main line (they've diverged, or a merge brought your commits in from the side), the remote
+  copy gets its own `origin/…` lane and your branch forks off it.
 - `✓ merged` after a branch name means its changes are already on trunk even though its commits aren't:
   it was squash-merged (its combined change matches one trunk commit, including GitLab's squash + merge
   commit) or rebase-merged (every commit has an equivalent on trunk). Deleting it then loses nothing,

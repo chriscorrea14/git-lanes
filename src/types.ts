@@ -24,6 +24,8 @@ export interface Branch {
   upstreamSha?: string;
   ahead: number;
   behind: number;
+  /** Other local branches are built on commits of its remote copy that it doesn't have: those are loaded and drawn. */
+  showRemote?: boolean;
   /** Detached HEAD pseudo-branch. */
   detached?: boolean;
   /** Path of another worktree that has this branch checked out (git won't check it out here too). */

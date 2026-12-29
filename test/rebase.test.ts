@@ -94,6 +94,51 @@ describe('planRebase', () => {
   });
 });
 
+describe('rebasing around a remote copy that is ahead', () => {
+  /** dev at d1 (plus a local commit if diverged), origin/dev two commits on, feat off the first of them. */
+  async function ahead(diverged: boolean) {
+    repo = new TestRepo();
+    const m1 = repo.commit('m1');
+    repo.sh('remote', 'add', 'origin', '/nonexistent');
+    repo.checkout('-b', 'dev');
+    const d1 = repo.commit('d1');
+    const r1 = repo.commit('r1');
+    const r2 = repo.commit('r2');
+    repo.sh('update-ref', 'refs/remotes/origin/dev', r2);
+    repo.checkout('-b', 'feat', r1);
+    const f1 = repo.commit('f1');
+    repo.checkout('dev');
+    repo.sh('reset', '-q', '--hard', d1);
+    const u1 = diverged ? repo.commit('u1') : d1;
+    repo.checkout('main');
+    const m2 = repo.commit('m2');
+    return { m1, m2, d1, r1, r2, f1, u1, ...(await load()) };
+  }
+
+  it("replays only a stacked branch's own commits, not the unpulled ones under it", async () => {
+    const s = await ahead(false);
+    const plan = planRebase(s.raw, s.layout, draggableLane(s.layout, s.f1)!, s.r2, { dirty: false });
+    expect(plan.branch).toBe('feat');
+    expect(await replayCount(repo.git, plan)).toBe(1);
+  });
+
+  it("can't drag a commit the local branch doesn't have, nor drop the branch on one", async () => {
+    const s = await ahead(false);
+    expect(draggableLane(s.layout, s.r1)).toBeUndefined();
+    const dev = draggableLane(s.layout, s.d1)!;
+    expect(invalidReason(s.layout, dev, s.r2)).toBe('dev is only behind that commit; pull instead of rebasing.');
+    const plan = planRebase(s.raw, s.layout, dev, s.m2, { dirty: false });
+    expect(plan.laneCommits).toBe(1);
+  });
+
+  it('replays the local commits of a diverged branch onto its remote', async () => {
+    const s = await ahead(true);
+    const plan = planRebase(s.raw, s.layout, draggableLane(s.layout, s.u1)!, s.r2, { dirty: false });
+    expect(plan.branch).toBe('dev');
+    expect(await replayCount(repo.git, plan)).toBe(1);
+  });
+});
+
 describe('planRebase worktrees', () => {
   it('plans a rebase in the worktree that has the branch checked out', async () => {
     const s = setup();

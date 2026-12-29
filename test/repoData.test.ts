@@ -163,6 +163,28 @@ describe('loadRepo', () => {
     expect(raw.branches.filter((b) => b.noCommits).map((b) => b.name)).toEqual(['new']);
   });
 
+  it("loads a remote copy's unpulled commits only when another branch is built on them", async () => {
+    repo = new TestRepo();
+    repo.commit('m1');
+    repo.sh('remote', 'add', 'origin', '/nonexistent');
+    repo.checkout('-b', 'dev');
+    const d1 = repo.commit('d1');
+    const r1 = repo.commit('r1');
+    const r2 = repo.commit('r2');
+    repo.sh('update-ref', 'refs/remotes/origin/dev', r2);
+    repo.sh('reset', '-q', '--hard', d1);
+    const before = await loadRepo(repo.git, { trunkCommits: 50 });
+    expect(before.branches[0]).toMatchObject({ name: 'dev', behind: 2 });
+    expect(before.branches[0].showRemote).toBeUndefined();
+    expect(before.commits[r2]).toBeUndefined();
+
+    repo.checkout('-b', 'feat', r1);
+    repo.commit('f1');
+    const after = await loadRepo(repo.git, { trunkCommits: 50 });
+    expect(after.branches.find((b) => b.name === 'dev')).toMatchObject({ tip: d1, showRemote: true });
+    expect(after.commits[r2]).toBeDefined();
+  });
+
   it('parses worktree list output', () => {
     const out = 'worktree /a\nHEAD 1\nbranch refs/heads/main\n\nworktree /b\nHEAD 2\ndetached\n\nworktree /c\nHEAD 3\nbranch refs/heads/x/y\n';
     expect([...parseWorktrees(out)]).toEqual([

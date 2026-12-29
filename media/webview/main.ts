@@ -448,8 +448,11 @@ function render() {
         ? tracks
           ? `upstream: ${b.upstream}, another branch (↑↓ compare with it)`
           : `${b.untracked ? 'on remote as' : 'upstream'}: ${b.upstream}`
+        : lane.kind === 'remote'
+        ? `the remote copy of ${raw.branches.find((x) => x.upstream === lane.name)?.name}; small dots: not pulled yet`
         : lane.kind === 'branch' && !lane.startsAt && 'not on any remote yet (all commits unpushed)',
       lane.startsAt && `${b?.noCommits ? 'no commits of its own yet; starts' : 'points'} at ${lane.startsAt.slice(0, 10)}${laneOfSha(lane.startsAt)}`,
+      b?.showRemote && b.tip !== lane.commits[0] && `runs up to ${b.upstream}; small dots: not pulled yet`,
       b?.worktree && `checked out in worktree ${b.worktree}`,
     ]
       .filter(Boolean)
@@ -524,12 +527,12 @@ function render() {
     const onHead = layout.headPath.has(e.from) && layout.headPath.has(e.to);
     el(
       'path',
-      { d, class: `edge ${e.kind}${onHead ? ' on-head' : ' off'}`, stroke: colorOf(layout, a.lane), 'data-from': e.from, 'data-to': e.to },
+      { d, class: `edge ${e.kind}${onHead ? ' on-head' : ' off'}${e.kind === 'lane' && a.unpulled ? ' unpulled' : ''}`, stroke: colorOf(layout, a.lane), 'data-from': e.from, 'data-to': e.to },
       edgeLayer,
     );
   }
 
-  // Nodes.
+  // Nodes. Commits only on the remote copy so far are smaller.
   // Branches with no commits on a lane of their own: a capped stub where their next commit would go.
   const stubLayer = el('g', { class: 'stubs' }, svg);
   for (const lane of layout.lanes) {
@@ -552,20 +555,21 @@ function render() {
     if (state.selection.includes(n.sha)) el('circle', { r: DOT_R + 4, class: 'sel-ring', stroke: color }, g);
     const refs = layout.refs[n.sha] ?? [];
     if (refs.some((r) => r.kind === 'remote')) el('circle', { r: DOT_R + 3, class: 'remote-ring', stroke: color }, g);
-    if (n.merge) el('rect', { x: -DOT_R, y: -DOT_R, width: DOT_R * 2, height: DOT_R * 2, transform: 'rotate(45)', class: 'dot', fill: color, stroke: color }, g);
-    else el('circle', { r: DOT_R, class: `dot${n.unpushed ? ' unpushed' : ''}`, fill: n.unpushed ? 'var(--bg)' : color, stroke: color }, g);
+    const dot = n.unpulled ? DOT_R * 0.7 : DOT_R;
+    if (n.merge) el('rect', { x: -dot, y: -dot, width: dot * 2, height: dot * 2, transform: 'rotate(45)', class: 'dot', fill: color, stroke: color }, g);
+    else el('circle', { r: dot, class: `dot${n.unpushed ? ' unpushed' : ''}`, fill: n.unpushed ? 'var(--bg)' : color, stroke: color }, g);
     if (n.sha === raw.head.sha) el('circle', { r: 2, class: 'head-dot' }, g);
   }
 
   // Message column: ref labels for the row, then HEAD's first-parent history (trunk subjects dimmed elsewhere).
-  const laneNames = new Set(layout.lanes.filter((l) => !l.startsAt).map((l) => l.name));
+  const laneNames = new Set(layout.lanes.filter((l) => !l.branch || l.branch.tip === l.commits[0]).map((l) => l.name));
   const byRow = new Map<number, LayoutNode[]>();
   for (const n of layout.nodes) byRow.set(n.row, [...(byRow.get(n.row) ?? []), n]);
   const msgs = el('g', { class: 'messages' }, svg);
   for (const [row, nodes] of byRow) {
     const head = nodes.find((n) => layout.headPath.has(n.sha));
     const pick = showSubjects ? head ?? nodes.find((n) => n.lane === 0) : undefined;
-    // Branches with commits of their own are named in the header; everything else is labelled here.
+    // Branches at the top of their lane are named in the header; everything else is labelled here.
     const labels = nodes.flatMap((n) =>
       (layout.refs[n.sha] ?? [])
         .filter((r) => r.kind !== 'branch' || !laneNames.has(r.name))
@@ -865,7 +869,7 @@ function showPopover(sha: string, anchor: Element, pinned: boolean, mouse?: Poin
     const tipOf = (name: string) => (name === raw.trunk.name ? raw.trunk.tip : raw.branches.find((b) => b.name === name)?.tip);
     // Local branches whose tip this is, then the branch whose lane it's on.
     const tips = branchRefs.map((r) => r.name).filter((n) => local.has(n) && tipOf(n) === sha);
-    const branchesHere = [...new Set([...tips, ...(laneBranch && local.has(laneBranch) ? [laneBranch] : [])])];
+    const branchesHere = [...new Set([...tips, ...(laneBranch && local.has(laneBranch) && !node?.unpulled ? [laneBranch] : [])])];
     const current = raw.head.branch;
 
     // Commit-level actions.

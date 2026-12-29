@@ -203,6 +203,31 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
     for (const c of parseCommits(out)) commits[c.sha] = c;
   }
 
+  // A remote copy that's ahead is drawn too when another local branch is built on it (some of its
+  // unpulled commits are loaded already); otherwise those commits would look like that branch's own.
+  const ahead = await Promise.all(
+    branches
+      .filter((b) => b.behind > 0 && b.upstreamSha && !otherUpstream(b))
+      .map(async (b) => {
+        const out = await git.run(['rev-list', '--first-parent', b.upstreamSha!, '--not', b.tip, trunkTip, '--']);
+        return { b, needed: out.split('\n').some((sha) => commits[sha]) };
+      }),
+  );
+  const shown = ahead.filter((a) => a.needed).map((a) => a.b);
+  if (shown.length > 0) {
+    for (const b of shown) b.showRemote = true;
+    const out = await git.run([
+      'log',
+      `--format=${COMMIT_FORMAT}`,
+      ...shown.map((b) => b.upstreamSha!),
+      '--not',
+      ...branches.map((b) => b.tip),
+      trunkTip,
+      '--',
+    ]);
+    for (const c of parseCommits(out)) commits[c.sha] = c;
+  }
+
   // Trunk-reachable commits we need to anchor: fork points and tips of fully merged branches.
   const anchors = new Set<string>();
   for (const c of Object.values(commits)) for (const p of c.parents) if (!commits[p]) anchors.add(p);

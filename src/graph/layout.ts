@@ -5,7 +5,8 @@ export type Alignment = 'top' | 'forkPoint';
 
 export interface Lane {
   index: number;
-  kind: 'trunk' | 'branch' | 'merged' | 'detached';
+  /** `remote`: a branch's remote copy, when the local branch isn't on its first-parent line. */
+  kind: 'trunk' | 'branch' | 'remote' | 'merged' | 'detached';
   /** Branch name; undefined for merged sub-lanes. */
   name?: string;
   branch?: Branch;
@@ -29,6 +30,8 @@ export interface LayoutNode {
   column: number;
   row: number;
   unpushed: boolean;
+  /** Only on the branch's remote copy so far. */
+  unpulled: boolean;
   merge: boolean;
 }
 
@@ -84,6 +87,28 @@ export interface LayoutOptions {
   minGap?: number;
 }
 
+/** A branch as laid out: `tip` is where its lane starts, which can be ahead of the local branch. */
+interface ShownBranch extends Branch {
+  /** For a remote copy with its own lane (named like `origin/x`): the local branch's name. */
+  remoteOf?: string;
+}
+type ShownGraph = Omit<RawGraph, 'branches'> & { branches: ShownBranch[] };
+
+/**
+ * The branches to give lanes. Where a remote copy's unpulled commits are drawn, a branch further down
+ * its first-parent line starts at the remote's tip. Otherwise (diverged, or the remote merged the
+ * branch in from the side) the remote copy gets a second lane, so the local tip stays in sight.
+ */
+function shownBranches(raw: RawGraph): ShownBranch[] {
+  return raw.branches.flatMap((b): ShownBranch[] => {
+    if (!b.showRemote) return [b];
+    let sha: string | undefined = b.upstreamSha;
+    while (sha && sha !== b.tip) sha = raw.commits[sha]?.parents[0];
+    if (sha) return [{ ...b, tip: b.upstreamSha! }];
+    return [{ name: b.upstream!, tip: b.upstreamSha!, ahead: 0, behind: 0, remoteOf: b.name }, b];
+  });
+}
+
 /** Number of non-trunk commits reachable from each branch tip. */
 function exclusiveCounts(raw: RawGraph, trunkSet: Set<string>): Map<string, number> {
   const counts = new Map<string, number>();
@@ -113,13 +138,13 @@ const mergedFrom = (subject: string) =>
  * first-parent chain: e.g. a `git pull` merge ("Merge branch 'x' of <url> into x") brings in commits
  * pushed to x from elsewhere. Returns commit -> that branch's name.
  */
-function ownSideChains(raw: RawGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
+function ownSideChains(raw: ShownGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
   const names = (ref: string, name: string) => ref === name || raw.remotes.some((r) => ref === `${r}/${name}`);
   const home = new Map<string, string | null>();
   const firstParents = new Map<string, Set<string>>();
   for (const c of Object.values(raw.commits)) {
     const from = c.parents.length > 1 ? mergedFrom(c.subject) : undefined;
-    const branch = from && raw.branches.find((b) => !b.detached && names(from, b.name));
+    const branch = from && raw.branches.find((b) => !b.detached && names(from, b.remoteOf ?? b.name));
     if (!branch) continue;
     let own = firstParents.get(branch.name);
     if (!own) {
@@ -144,7 +169,7 @@ function ownSideChains(raw: RawGraph, isBranchCommit: (sha: string) => boolean):
  * branches came off each): it goes to the one the others came off.
  * Returns commit -> name of the branch it's reserved for.
  */
-function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
+function reservedForBases(raw: ShownGraph, isBranchCommit: (sha: string) => boolean): Map<string, string> {
   const firstParents = (tip: string | undefined) => {
     const out: string[] = [];
     for (let sha = tip; sha && isBranchCommit(sha); sha = raw.commits[sha].parents[0]) out.push(sha);
@@ -156,7 +181,7 @@ function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolea
     .map((b) => {
       const chain = firstParents(b.tip);
       // The commits pushed under this branch's own name.
-      const ownRemote = b.upstreamRemote && b.upstream === `${b.upstreamRemote}/${b.name}` ? b.upstreamSha : undefined;
+      const ownRemote = b.remoteOf ? b.tip : b.upstreamRemote && b.upstream === `${b.upstreamRemote}/${b.name}` ? b.upstreamSha : undefined;
       return { b, chain, set: new Set(chain), remote: new Set(firstParents(ownRemote)) };
     })
     .filter((x) => x.chain.length);
@@ -174,8 +199,8 @@ function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolea
         prefer(x.remote.has(shared[0]), y.remote.has(shared[0])) ??
         prefer(names(y.b.upstream, x.b.name), names(x.b.upstream, y.b.name)) ??
         prefer(
-          shared.some((sha) => mergedInto(raw.commits[sha].subject) === x.b.name),
-          shared.some((sha) => mergedInto(raw.commits[sha].subject) === y.b.name),
+          shared.some((sha) => mergedInto(raw.commits[sha].subject) === (x.b.remoteOf ?? x.b.name)),
+          shared.some((sha) => mergedInto(raw.commits[sha].subject) === (y.b.remoteOf ?? y.b.name)),
         ) ??
         prefer(names(y.b.createdFrom, x.b.name), names(x.b.createdFrom, y.b.name));
       if (!base) continue;
@@ -196,6 +221,7 @@ function reservedForBases(raw: RawGraph, isBranchCommit: (sha: string) => boolea
 }
 
 export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
+  const shown: ShownGraph = { ...raw, branches: shownBranches(raw) };
   const trunkSet = new Set(raw.trunk.commits);
   const isBranchCommit = (sha: string) => !!raw.commits[sha] && !trunkSet.has(sha);
 
@@ -206,21 +232,21 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const owner = new Map<string, number>();
   raw.trunk.commits.forEach((sha) => owner.set(sha, 0));
 
-  const counts = exclusiveCounts(raw, trunkSet);
-  const ordered = [...raw.branches].sort(
+  const counts = exclusiveCounts(shown, trunkSet);
+  const ordered = [...shown.branches].sort(
     (a, b) => counts.get(a.name)! - counts.get(b.name)! || a.name.localeCompare(b.name),
   );
   // Of the branches pointing at the same commit, one gets the lane: one with commits of its own,
   // then one pushed under its own name, then the checked-out one, then the first by name.
-  const byTip = new Map<string, Branch[]>();
-  for (const b of raw.branches) byTip.set(b.tip, [...(byTip.get(b.tip) ?? []), b]);
-  const rank = (b: Branch) => (b.detached ? 4 : b.noCommits ? 3 : b.upstream && !otherUpstream(b) ? 0 : b.name === raw.head.branch ? 1 : 2);
+  const byTip = new Map<string, ShownBranch[]>();
+  for (const b of shown.branches) byTip.set(b.tip, [...(byTip.get(b.tip) ?? []), b]);
+  const rank = (b: ShownBranch) => (b.remoteOf ? 0 : b.detached ? 4 : b.noCommits ? 3 : b.upstream && !otherUpstream(b) ? 0 : b.name === raw.head.branch ? 1 : 2);
   for (const list of byTip.values()) list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
-  const laneNameOf = new Map(raw.branches.map((b) => [b.name, byTip.get(b.tip)![0].name]));
+  const laneNameOf = new Map(shown.branches.map((b) => [b.name, byTip.get(b.tip)![0].name]));
   const byLaneName = (m: Map<string, string>) => new Map([...m].map(([sha, name]) => [sha, laneNameOf.get(name) ?? name]));
 
-  const reserved = byLaneName(reservedForBases(raw, isBranchCommit));
-  const sideHome = byLaneName(ownSideChains(raw, isBranchCommit));
+  const reserved = byLaneName(reservedForBases(shown, isBranchCommit));
+  const sideHome = byLaneName(ownSideChains(shown, isBranchCommit));
   const claimedBranches = new Set<string>();
   /** The branch whose history a lane holds: its own name, or for a side chain, the branch it came from. */
   const laneHome = new Map<Lane, string | undefined>();
@@ -248,24 +274,25 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     if (claimedBranches.has(b.name)) continue;
     claimedBranches.add(b.name);
     if (!isBranchCommit(tip) || owner.has(tip)) continue;
-    const addLane = (branch: Branch): Lane => {
+    const addLane = (branch: ShownBranch): Lane => {
       const lane: Lane = {
         index: lanes.length,
-        kind: branch.detached ? 'detached' : 'branch',
+        kind: branch.detached ? 'detached' : branch.remoteOf ? 'remote' : 'branch',
         name: branch.name,
-        branch,
+        branch: raw.branches.find((x) => x.name === branch.name),
         commits: [],
         isHead: false,
         column: 0,
       };
       lanes.push(lane);
-      laneHome.set(lane, branch.name);
+      // A local branch and its remote copy share a history.
+      laneHome.set(lane, shown.branches.find((x) => x.remoteOf === branch.name)?.name ?? branch.name);
       return lane;
     };
     const lane = addLane(b);
     for (const o of others) if (!o.detached) addLane(o); // stay empty
-    if (b.noCommits) {
-      // Just created: its commits were made on some other branch. It only takes them if none has them.
+    if (b.noCommits || b.detached) {
+      // Just created, or a detached HEAD: its commits belong to other branches. It only takes those none has.
       stopped.push([lane, tip]);
       forkedOff.add(tip);
     } else claimChain(tip, lane, true);
@@ -595,6 +622,22 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     else if (lane.kind === 'branch') lane.commits.forEach((s) => unpushed.add(s));
   }
 
+  // The top of a lane that runs past its local branch, down to what the local branch already has.
+  const unpulled = new Set<string>();
+  for (const b of raw.branches) {
+    if (!b.showRemote) continue;
+    const have = new Set<string>();
+    const stack = [b.tip];
+    while (stack.length) {
+      const sha = stack.pop()!;
+      if (have.has(sha) || !isBranchCommit(sha)) continue;
+      have.add(sha);
+      stack.push(...raw.commits[sha].parents);
+    }
+    const lane = sortedLanes.find((l) => l.kind === 'remote' && l.name === b.upstream) ?? sortedLanes.find((l) => l.name === b.name);
+    for (const sha of lane?.commits ?? []) if (!have.has(sha)) unpulled.add(sha);
+  }
+
   // --- Gap collapse: long runs of rows holding only an uninteresting trunk commit. ---
   const rowCount = Math.max(-1, ...rawRow.values()) + 1;
   const byRow: string[][] = Array.from({ length: rowCount }, () => []);
@@ -648,6 +691,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       column: sortedLanes[owner.get(sha)!].column,
       row: displayRow[r],
       unpushed: unpushed.has(sha),
+      unpulled: unpulled.has(sha),
       merge: raw.commits[sha].parents.length > 1,
     });
   }

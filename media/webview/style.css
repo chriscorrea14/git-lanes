@@ -200,6 +200,9 @@ svg.graph {
 .edge.merge {
   stroke-dasharray: 4 3;
 }
+.edge.unpulled {
+  stroke-dasharray: 3 3;
+}
 /* Hovering a merge commit: its merge lines and the commits they bring in. */
 .edge.merge.hl {
   stroke-width: 3;

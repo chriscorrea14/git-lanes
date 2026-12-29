@@ -234,6 +234,106 @@ describe('branches pointing at the same commit', () => {
   });
 });
 
+describe('detached HEAD', () => {
+  const spec = (tip: string): Spec => ({
+    trunk: ['m1'],
+    commits: { h1: ['d2'], d3: ['d2'], d2: ['d1'], d1: ['m1'] },
+    branches: { dev: 'd3', HEAD: { tip, detached: true } },
+    head: tip,
+  });
+
+  it("is an empty lane when it's partway down a branch, which keeps its commits", () => {
+    const l = layout(spec('d2'));
+    expect(l.lanes.find((x) => x.name === 'dev')!.commits).toEqual(['d3', 'd2', 'd1']);
+    expect(l.lanes.find((x) => x.kind === 'detached')).toMatchObject({ commits: [], startsAt: 'd2', isHead: true });
+  });
+
+  it('has a lane with just the commits no branch has', () => {
+    const l = layout(spec('h1'));
+    expect(l.lanes.find((x) => x.kind === 'detached')!.commits).toEqual(['h1']);
+    expect(l.lanes.find((x) => x.name === 'dev')!.commits).toEqual(['d3', 'd2', 'd1']);
+  });
+});
+
+describe('branches built on commits of a remote copy that are not pulled yet', () => {
+  const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!;
+  const behind = (tip: string, upstreamSha: string, counts: Partial<Branch>): Partial<Branch> => ({
+    tip, upstream: 'origin/dev', upstreamRemote: 'origin', upstreamSha, showRemote: true, ...counts,
+  });
+  const unpulled = (l: Layout) => l.nodes.filter((n) => n.unpulled).map((n) => n.sha).sort();
+
+  it("runs the branch's lane up to the remote's tip, marking what isn't pulled", () => {
+    const l = layout({
+      trunk: ['m1'],
+      commits: { r4: ['r3'], f1: ['r3'], r3: ['d2'], d2: ['d1'], d1: ['m1'] },
+      branches: { dev: behind('d2', 'r4', { behind: 2 }), feat: { tip: 'f1', createdFrom: 'origin/dev' } },
+      head: 'dev',
+    });
+    expect(laneOf(l, 'dev')).toMatchObject({ commits: ['r4', 'r3', 'd2', 'd1'], isHead: true, column: 1 });
+    expect(laneOf(l, 'dev').branch!.tip).toBe('d2');
+    expect(laneOf(l, 'feat').commits).toEqual(['f1']);
+    expect(edgeKinds(l)).toEqual(['d1->m1:fork', 'f1->r3:fork']);
+    expect(unpulled(l)).toEqual(['r3', 'r4']);
+    expect(l.refs.d2.map((r) => r.name)).toEqual(['dev']);
+    expect(l.nodes.filter((n) => n.unpushed).map((n) => n.sha)).toEqual(['f1']);
+  });
+
+  it("gives a diverged branch's remote its own lane, which the local commits fork off", () => {
+    const l = layout({
+      trunk: ['m1'],
+      commits: { r2: ['r1'], f1: ['r1'], r1: ['d1'], u1: ['d1'], d1: ['m1'] },
+      branches: { dev: behind('u1', 'r2', { ahead: 1, behind: 2 }), feat: { tip: 'f1', createdFrom: 'origin/dev' } },
+    });
+    expect(laneOf(l, 'origin/dev')).toMatchObject({ kind: 'remote', commits: ['r2', 'r1', 'd1'] });
+    expect(laneOf(l, 'dev').commits).toEqual(['u1']);
+    expect(laneOf(l, 'feat').commits).toEqual(['f1']);
+    expect(edgeKinds(l)).toEqual(['d1->m1:fork', 'f1->r1:fork', 'u1->d1:fork']);
+    expect(unpulled(l)).toEqual(['r1', 'r2']);
+  });
+
+  it("folds what the remote merged from its own history when merged lanes are hidden", () => {
+    // r2 is a pull merge on dev made by someone else; feat was created on top of it.
+    const l = computeLayout(
+      graph({
+        trunk: ['m1'],
+        commits: { f1: ['r2'], r2: ['r1', 'p1'], r1: ['d1'], p1: ['d1'], d1: ['m1'] },
+        branches: { dev: behind('d1', 'r2', { behind: 3 }), feat: 'f1' },
+        subjects: { r2: "Merge branch 'dev' of https://example.com/repo into dev" },
+      }),
+      { alignment: 'top', hideMergedLanes: true },
+    );
+    expect(laneNames(l)).toEqual(['main', 'dev', 'feat']);
+    expect(l.foldedMerges).toEqual({ r2: 'p1' });
+  });
+
+  it('keeps the local branch in sight when the remote only has its commits through a merge', () => {
+    // dev (local) is at p1, which a pull merge (r2) brought into origin/dev from the side.
+    const spec: Spec = {
+      trunk: ['m1'],
+      commits: { f1: ['r3'], r3: ['r2'], r2: ['r1', 'p2'], r1: ['d1'], p2: ['p1'], p1: ['p0'], p0: ['d1'], d1: ['m1'] },
+      branches: { dev: behind('p1', 'r3', { behind: 4 }), feat: 'f1' },
+      subjects: { r2: "Merge branch 'dev' of https://example.com/repo into dev" },
+      head: 'dev',
+    };
+    const l = computeLayout(graph(spec), { alignment: 'top', hideMergedLanes: true });
+    expect(laneOf(l, 'origin/dev')).toMatchObject({ kind: 'remote', commits: ['r3', 'r2', 'r1', 'd1'] });
+    expect(laneOf(l, 'dev')).toMatchObject({ commits: ['p1', 'p0'], isHead: true });
+    expect(laneOf(l, 'feat').commits).toEqual(['f1']);
+    expect(laneNames(l)).not.toContain('<merged>');
+    expect(l.nodes.filter((n) => n.unpushed).map((n) => n.sha)).toEqual(['f1']);
+  });
+
+  it('puts a branch created at the remote tip on it as an empty lane', () => {
+    const l = layout({
+      trunk: ['m1'],
+      commits: { r1: ['d1'], d1: ['m1'] },
+      branches: { dev: behind('d1', 'r1', { behind: 1 }), anew: { tip: 'r1', noCommits: true } },
+    });
+    expect(laneOf(l, 'dev').commits).toEqual(['r1', 'd1']);
+    expect(laneOf(l, 'anew')).toMatchObject({ commits: [], startsAt: 'r1' });
+  });
+});
+
 describe('branches with no commits of their own yet', () => {
   const laneOf = (l: Layout, name: string) => l.lanes.find((x) => x.name === name)!;
   const fresh = (tip: string) => ({ tip, noCommits: true });

@@ -12,10 +12,10 @@ export interface RebasePlan {
   worktree?: string;
 }
 
-/** Lane index of a commit if that lane can be dragged (a named, non-trunk branch). */
+/** Lane index of a commit if that lane can be dragged (a named, non-trunk branch that has the commit). */
 export function draggableLane(layout: Layout, sha: string): number | undefined {
   const node = layout.nodeBySha.get(sha);
-  if (!node) return undefined;
+  if (!node || node.unpulled) return undefined;
   return layout.lanes[node.lane].kind === 'branch' ? node.lane : undefined;
 }
 
@@ -27,6 +27,7 @@ export function draggableLane(layout: Layout, sha: string): number | undefined {
  */
 export function invalidReason(layout: Layout, lane: number, target: string): string | undefined {
   const l = layout.lanes[lane];
+  if (l.commits.includes(target) && layout.nodeBySha.get(target)?.unpulled) return `${l.name} is only behind that commit; pull instead of rebasing.`;
   if (l.commits.includes(target)) return `That commit is part of ${l.name} itself.`;
   const bottom = l.commits.at(-1)!;
   const fork = layout.edges.find((e) => e.from === bottom && e.kind === 'fork');
@@ -42,7 +43,7 @@ function descendantsOfTip(layout: Layout, lane: number): Set<string> {
     children.get(e.to)!.push(e.from);
   }
   const found = new Set<string>();
-  const stack = [...(children.get(layout.lanes[lane].commits[0]) ?? [])];
+  const stack = [...(children.get(layout.lanes[lane].branch!.tip) ?? [])];
   while (stack.length) {
     const sha = stack.pop()!;
     if (found.has(sha)) continue;
@@ -79,30 +80,32 @@ export function planRebase(raw: RawGraph, layout: Layout, lane: number, target: 
   const forkLane = forkEdge ? layout.lanes[layout.nodeBySha.get(forkEdge.to)!.lane] : undefined;
   let upstream: string;
   if (!forkLane || forkLane.kind === 'trunk') upstream = raw.trunk.tip;
-  else if (forkLane.branch) upstream = forkLane.branch.tip;
+  // The lane's top: ahead of the local branch if unpulled commits of its remote copy are drawn.
+  else if (forkLane.branch) upstream = forkLane.commits[0];
   else upstream = raw.commits[bottom].parents[0];
 
   const b = l.branch;
+  const own = l.commits.slice(l.commits.indexOf(b.tip)); // without unpulled commits
   const warnings: string[] = [];
-  if (b.upstream && b.upstreamSha && b.ahead < l.commits.length) {
+  if (b.upstream && b.upstreamSha && b.ahead < own.length) {
     warnings.push(`${b.name} has commits already pushed to ${b.upstream}; you will need to force-push.`);
   }
   if (b.worktree) {
     warnings.push(`${b.name} is checked out in the worktree ${b.worktree}; the rebase runs there. If it stops on a conflict, resolve it in that worktree.`);
   } else if (raw.head.branch !== b.name) warnings.push(`This will check out ${b.name}.`);
   if (ctx.dirty) warnings.push('Uncommitted changes will be stashed and re-applied (--autostash).');
-  if (l.commits.some((s) => raw.commits[s].parents.length > 1)) {
+  if (own.some((s) => raw.commits[s].parents.length > 1)) {
     warnings.push('Merge commits in the branch will be flattened.');
   }
   const stacked = layout.lanes.filter((other) => {
     if (other.index === lane || other.kind === 'trunk') return false;
-    if (other.startsAt) return l.commits.includes(other.startsAt);
+    if (other.startsAt) return own.includes(other.startsAt);
     const ob = other.commits.at(-1)!;
-    return layout.edges.some((e) => e.from === ob && e.kind === 'fork' && l.commits.includes(e.to));
+    return layout.edges.some((e) => e.from === ob && e.kind === 'fork' && own.includes(e.to));
   });
   if (stacked.length) {
     warnings.push(`Branches stacked on it will not move: ${stacked.map((s) => s.name ?? '(merged)').join(', ')}.`);
   }
 
-  return { branch: b.name, upstream, target, laneCommits: l.commits.length, warnings, worktree: b.worktree };
+  return { branch: b.name, upstream, target, laneCommits: own.length, warnings, worktree: b.worktree };
 }
