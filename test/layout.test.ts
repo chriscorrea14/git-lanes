@@ -579,6 +579,29 @@ describe('row packing', () => {
     expect(at(l, 'm4')).toEqual([0, 0]);
   });
 
+  it('forkPoint: merged-in commits sit just below their merges, leaving gaps between them', () => {
+    // x merges z's commits at x7 (z5), x4 (z3) and x2 (z2); z forked from the bottom of a long trunk.
+    const spec: Spec = {
+      trunk: ['m9', 'm8', 'm7', 'm6', 'm5', 'm4', 'm3', 'm2', 'm1'],
+      commits: {
+        x8: ['x7'], x7: ['x6', 'z5'], x6: ['x5'], x5: ['x4'], x4: ['x3', 'z3'], x3: ['x2'], x2: ['x1', 'z2'], x1: ['m7'],
+        z6: ['z5'], z5: ['z4'], z4: ['z3'], z3: ['z2'], z2: ['z1'], z1: ['m1'],
+      },
+      branches: { x: 'x8', z: 'z6' },
+    };
+    const l = layout(spec, 'forkPoint');
+    const row = (s: string) => at(l, s)[1];
+    expect(row('z5')).toBe(row('x7') + 1);
+    expect(row('z3')).toBe(row('x4') + 1);
+    expect(row('z2')).toBe(row('x2') + 1);
+    // The others stay as low as they can: above the next commit, or above where the branch forked.
+    expect(row('z6')).toBe(row('z5') - 1);
+    expect(row('z4')).toBe(row('z3') - 1);
+    expect(row('z1')).toBe(row('m1') - 1);
+    expect(row('x1')).toBe(row('m7') - 1);
+    for (const e of l.edges) expect(row(e.to)).toBeGreaterThan(row(e.from));
+  });
+
   it('never puts a parent at or above its child', () => {
     for (const alignment of ['top', 'forkPoint'] as const) {
       const l = layout(
@@ -638,5 +661,60 @@ describe('upstream markers', () => {
     });
     expect(l.refs['a']).toContainEqual({ name: 'origin/x', kind: 'remote' });
     expect(l.nodes.filter((n) => n.unpushed).map((n) => n.sha).sort()).toEqual(['b', 'c']);
+  });
+});
+
+describe('fit tips on screen', () => {
+  const run = (p: string, n: number) => Array.from({ length: n }, (_, i) => `${p}${n - i}`); // p<n>..p1
+  const chain = (shas: string[], base: string) => Object.fromEntries(shas.map((s, i) => [s, [shas[i + 1] ?? base]]));
+  // x is built on y's tip, y on z's tip: z's tip is 30 rows down.
+  const spec: Spec = {
+    trunk: ['m2', 'm1'],
+    commits: { ...chain(run('x', 20), 'y10'), ...chain(run('y', 10), 'z5'), ...chain(run('z', 5), 'm1'), side: ['x10'] },
+    branches: { x: 'x20', y: 'y10', z: 'z5', side: 'side' },
+  };
+  const fit = (fitRows: number, extra = {}) => computeLayout(graph(spec), { alignment: 'fitTips', fitRows, ...extra });
+  const lowestTip = (l: Layout) => Math.max(...['x20', 'y10', 'z5', 'side'].map((s) => at(l, s)[1]));
+
+  it('is the same as top when everything already fits', () => {
+    expect(at(layout(spec), 'z5')[1]).toBe(30);
+    expect(fit(31).gaps).toEqual([]);
+    expect(fit(31).nodes).toEqual(layout(spec).nodes);
+  });
+
+  it('gets every tip into the available rows, whatever their number', () => {
+    for (let rows = 5; rows <= 30; rows++) {
+      const l = fit(rows);
+      expect(lowestTip(l)).toBeLessThan(rows);
+      // Every commit is either drawn or in a fold, and no parent is above its child.
+      expect(l.nodes.length + l.folded.size).toBe(Object.keys(graph(spec).commits).length);
+      const row = (s: string) => (l.nodeBySha.get(s) ?? l.folded.get(s))!.row;
+      for (const e of l.edges) expect(row(e.to)).toBeGreaterThanOrEqual(row(e.from));
+    }
+  });
+
+  it('folds no more than it has to', () => {
+    expect(lowestTip(fit(30))).toBeGreaterThanOrEqual(27);
+  });
+
+  it('keeps fork points in sight while plain commits are enough', () => {
+    expect(fit(12).nodeBySha.has('x10')).toBe(true);
+    expect(fit(5).nodeBySha.has('x10')).toBe(false);
+    // The branches still fork there, inside the fold.
+    expect(fit(5).edges).toContainEqual({ from: 'x11', to: 'x10', kind: 'fork' });
+  });
+
+  it('opens a fold, also when a resize made it start elsewhere', () => {
+    const [first] = fit(12).gaps;
+    const l = fit(16, { expandedGaps: new Set(first.hidden) });
+    for (const sha of first.hidden) expect(l.nodeBySha.has(sha)).toBe(true);
+  });
+
+  it('keeps the checked-out commit and the row a new branch is marked in', () => {
+    const raw = graph({ ...spec, branches: { ...(spec.branches as Record<string, string>), fresh: { tip: 'x5', noCommits: true } }, head: 'x3' });
+    const l = computeLayout(raw, { alignment: 'fitTips', fitRows: 14 });
+    expect(l.nodeBySha.has('x3')).toBe(true);
+    expect(l.nodeBySha.has('x5')).toBe(true);
+    expect(l.gaps.some((g) => g.row === l.nodeBySha.get('x5')!.row - 1)).toBe(false);
   });
 });

@@ -233,6 +233,19 @@ svg.graph {
   font-size: 11px;
   font-style: italic;
 }
+.fold-band {
+  fill: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.1));
+  fill-opacity: 0.5;
+}
+.fold:hover .fold-band {
+  fill-opacity: 1;
+}
+.fold-break {
+  fill: var(--bg);
+}
+.fold circle.off {
+  opacity: 0.45;
+}
 .gap:hover .gap-text {
   fill: var(--vscode-textLink-foreground);
 }
