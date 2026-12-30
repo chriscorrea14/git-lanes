@@ -468,6 +468,18 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     sha = first ? resolve(first) : undefined;
   }
 
+  // --- Refs. ---
+  const refs: Record<string, RefLabel[]> = {};
+  const addRef = (sha: string | undefined, label: RefLabel) => {
+    const at = sha && resolve(sha);
+    if (at && !refs[at]?.some((r) => r.name === label.name)) (refs[at] ??= []).push(label);
+  };
+  if (!raw.head.branch) addRef(raw.head.sha, { name: 'HEAD', kind: 'head' });
+  for (const b of [raw.trunk, ...raw.branches]) {
+    if (!b.detached) addRef(b.tip, { name: b.name, kind: 'branch' });
+    if (b.upstream) addRef(b.upstreamSha, { name: b.upstream, kind: 'remote' });
+  }
+
   // --- Rows. ---
   const shas = [...owner.keys()];
   const children = new Map<string, string[]>(shas.map((s) => [s, []]));
@@ -478,17 +490,16 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   }
   const topo = topoOrder(shas, children, parents);
   const rawRow = new Map<string, number>();
+  const minGap = opts.minGap ?? 4;
+  let trunkGaps: Gap[] | undefined; // for forkPoint, which places the rows with their gaps
   if (opts.alignment === 'top') {
     for (const sha of topo) {
       rawRow.set(sha, Math.max(-1, ...children.get(sha)!.map((c) => rawRow.get(c)!)) + 1);
     }
   } else {
-    const depth = new Map<string, number>();
-    for (const sha of [...topo].reverse()) {
-      depth.set(sha, Math.max(-1, ...parents.get(sha)!.map((p) => depth.get(p)!)) + 1);
-    }
-    const max = Math.max(0, ...depth.values());
-    for (const [sha, d] of depth) rawRow.set(sha, max - d);
+    const needed = new Set([raw.trunk.commits[0], raw.trunk.commits.at(-1)!, ...Object.keys(refs)]);
+    for (const e of edges) if (e.kind !== 'lane') needed.add(e.from).add(e.to);
+    trunkGaps = placeNearForks(raw.trunk.commits, needed, topo, children, parents, rawRow, minGap, opts.expandedGaps);
     raiseMerged(topo, children, edges, owner, rawRow);
   }
 
@@ -607,17 +618,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   });
   for (const [sha, lane] of owner) owner.set(sha, newIndex.get(lane)!);
 
-  // --- Refs, unpushed state. ---
-  const refs: Record<string, RefLabel[]> = {};
-  const addRef = (sha: string | undefined, label: RefLabel) => {
-    const at = sha && resolve(sha);
-    if (at && !refs[at]?.some((r) => r.name === label.name)) (refs[at] ??= []).push(label);
-  };
-  if (!raw.head.branch) addRef(raw.head.sha, { name: 'HEAD', kind: 'head' });
-  for (const b of [raw.trunk, ...raw.branches]) {
-    if (!b.detached) addRef(b.tip, { name: b.name, kind: 'branch' });
-    if (b.upstream) addRef(b.upstreamSha, { name: b.upstream, kind: 'remote' });
-  }
+  // --- Unpushed state. ---
   const unpushed = new Set<string>();
   for (const lane of sortedLanes) {
     if (lane.branch?.upstream) lane.commits.slice(0, lane.branch.ahead).forEach((s) => unpushed.add(s));
@@ -659,12 +660,15 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
       sha !== lastTrunk
     );
   };
-  const minGap = opts.minGap ?? 4;
   const displayRow = new Array<number>(rowCount);
   const gaps: Gap[] = [];
   // An empty lane's marker goes in the row above its commit: leave room if that's a top one.
   let out = lanes.some((l) => l.startsAt && rawRow.get(l.startsAt) === 0) ? 1 : 0;
-  for (let r = 0; r < rowCount; ) {
+  if (trunkGaps) {
+    for (const g of trunkGaps) gaps.push({ ...g, row: g.row + out });
+    for (let r = 0; r < rowCount; r++) displayRow[r] = out++;
+  }
+  for (let r = 0; r < rowCount && !trunkGaps; ) {
     let end = r;
     while (end < rowCount && boring(end)) end++;
     // Keep one visible boring row on each side of the gap for context.
@@ -686,8 +690,9 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   }
 
   const nodes: LayoutNode[] = [];
+  const inGap = new Set(gaps.flatMap((g) => g.hidden));
   for (const [sha, r] of rawRow) {
-    if (displayRow[r] < 0) continue;
+    if (inGap.has(sha)) continue;
     nodes.push({
       sha,
       lane: owner.get(sha)!,
@@ -713,6 +718,65 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     .filter((e) => e.to && nodeBySha.has(e.to));
 
   return { lanes: sortedLanes, nodes, edges: shownEdges, gaps, rowCount: out, columnCount: nextColumn, refs, headPath, foldedMerges, foldedSizes, nodeBySha };
+}
+
+/**
+ * Rows for `forkPoint`: each branch sits right above where it forked, and the trunk is as short as its
+ * branches allow. Only trunk commits in `needed` (forked from, merged, or pointed at) are sure to get a
+ * row; of a long run between two of those, as many are shown as fit beside the branches there, and the
+ * rest go into a gap. Fills in `rows` (a gap's commits all get its row) and returns the gaps.
+ */
+function placeNearForks(
+  trunk: string[],
+  needed: Set<string>,
+  topo: string[],
+  children: Map<string, string[]>,
+  parents: Map<string, string[]>,
+  rows: Map<string, number>,
+  minGap: number,
+  expanded?: Set<string>,
+): Gap[] {
+  // The runs of trunk commits between needed ones, by the needed one below.
+  const runs = new Map<string, { above: string; run: string[]; long: boolean }>();
+  const idle = new Set<string>();
+  let above = trunk[0];
+  let run: string[] = [];
+  for (const sha of trunk.slice(1)) {
+    if (!needed.has(sha)) {
+      idle.add(sha);
+      run.push(sha);
+      continue;
+    }
+    // A gap keeps a commit on each side of it, so it takes three rows.
+    runs.set(sha, { above, run, long: run.length - 2 >= minGap && !expanded?.has(run[1]) });
+    above = sha;
+    run = [];
+  }
+
+  // As high as everything above it allows; right for the trunk, too high for branches.
+  for (const sha of topo) {
+    if (idle.has(sha)) continue;
+    const r = runs.get(sha);
+    const below = r ? rows.get(r.above)! + (r.long ? 3 : r.run.length) + 1 : 0;
+    rows.set(sha, Math.max(below, ...children.get(sha)!.filter((c) => !idle.has(c)).map((c) => rows.get(c)! + 1)));
+  }
+  const gaps: Gap[] = [];
+  for (const [sha, { above, run }] of runs) {
+    const top = rows.get(above)! + 1;
+    const room = rows.get(sha)! - top;
+    // Too many to fit: the first, a gap, then as many as there's room for.
+    const hidden = run.length > room ? run.slice(1, run.length - (room - 2)) : [];
+    if (hidden.length) gaps.push({ row: top + 1, key: hidden[0], hidden });
+    run.forEach((s, i) => rows.set(s, top + (i <= 1 ? i : Math.max(1, i - Math.max(0, hidden.length - 1)))));
+  }
+
+  // Branches: as low as their parents allow.
+  const onTrunk = new Set(trunk);
+  const last = Math.max(...rows.values());
+  for (const sha of [...topo].reverse()) {
+    if (!onTrunk.has(sha)) rows.set(sha, Math.min(last + 1, ...parents.get(sha)!.map((p) => rows.get(p)!)) - 1);
+  }
+  return gaps;
 }
 
 /**

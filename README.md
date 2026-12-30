@@ -28,7 +28,7 @@ them.
 | Ctrl/⌘+F, or the search box | Search HEAD's history by subject, message, author or SHA prefix. Enter / Shift+Enter step through matches (opening collapsed history as needed); Escape clears. Only loaded commits are searched: use **More history** to go further back |
 | Escape | Close the popover and details pane (or cancel a drag in progress) |
 | Drag a branch commit onto another commit | Rebase that whole branch (fork point → tip) onto the target, after a confirm dialog. **Undo** is offered afterwards |
-| Click `… N commits …` | Expand collapsed trunk history |
+| Click `… N commits …` (or just the number, where a lane runs close by) | Expand collapsed trunk history |
 | Drag the bottom edge of the branch-name header | Resize it so long names fit; double-click that edge to fit the longest name (remembered across sessions) |
 
 **Push** opens a dialog: remote (defaults to the branch's upstream remote, else `origin`), **Set upstream**
@@ -89,7 +89,7 @@ lines count as *modified* (`~`); the rest are pure additions (`+`) or deletions 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `gitLanes.alignment` | `top` | `top`: all branch tips at the top. `forkPoint`: each branch sits right above where it forked, except that commits merged into another branch sit just below their merge |
+| `gitLanes.alignment` | `top` | `top`: all branch tips at the top. `forkPoint`: each branch sits right above where it forked, except that commits merged into another branch sit just below their merge; trunk commits beside a branch are collapsed as needed to keep the graph short |
 | `gitLanes.trunk` | `""` | Trunk ref; empty auto-detects |
 | `gitLanes.trunkCommits` | `50` | Minimum trunk commits loaded (more are loaded to reach old fork points) |
 | `gitLanes.showMergedLanes` | `true` | Draw lanes for commits merged in from elsewhere; off = merges as diamonds only |

@@ -495,7 +495,19 @@ function render() {
     const y = rowY(gap.row);
     el('line', { x1: laneX(0), x2: laneX(0), y1: y - ROW_H / 2, y2: y + ROW_H / 2, class: 'edge gap-line' }, g);
     const t = el('text', { x: laneX(0) + 10, y: y + 4, class: 'gap-text' }, g);
-    t.textContent = `… ${gap.hidden.length} commits …`;
+    // Other lanes can run alongside: use the longest label that ends before the nearest one.
+    const room = Math.min(...layout.edges.map((e) => {
+      const a = layout.nodeBySha.get(e.from)!;
+      if (a.column === 0 || a.row > gap.row || layout.nodeBySha.get(e.to)!.row < gap.row) return Infinity;
+      return laneX(a.column) - (e.kind === 'merge' ? LANE_W * 0.38 + 2 : DOT_R + 2);
+    })) - laneX(0);
+    const n = gap.hidden.length;
+    for (const [label, dx] of [[`… ${n} commits …`, 10], [`… ${n} …`, 10], [`${n}`, 5]] as const) {
+      t.textContent = label;
+      t.setAttribute('x', String(laneX(0) + dx));
+      if (dx + t.getComputedTextLength() <= room) break;
+    }
+    el('title', {}, g).textContent = `${n} commits hidden. Click to show them.`;
     g.addEventListener('click', () => {
       state.expandedGaps.add(gap.key);
       relayout();

@@ -641,11 +641,31 @@ describe('gaps', () => {
   it('collapses long idle trunk runs, keeping context rows', () => {
     const l = layout(spec, 'forkPoint');
     expect(l.gaps).toHaveLength(1);
-    // m12 is the tip and m2 shares a row with a; m11..m3 are boring -> m11 and m3 stay.
-    expect(l.gaps[0].hidden).toEqual(['m10', 'm9', 'm8', 'm7', 'm6', 'm5', 'm4']);
+    // m12 is the tip and a forks from m1; nothing is attached to m11..m2 -> m11 and m2 stay.
+    expect(l.gaps[0].hidden).toEqual(['m10', 'm9', 'm8', 'm7', 'm6', 'm5', 'm4', 'm3']);
     expect(l.nodeBySha.has('m10')).toBe(false);
-    expect(l.edges).toContainEqual({ from: 'm11', to: 'm3', kind: 'lane' });
-    expect(l.rowCount).toBe(12 - 7 + 1);
+    expect(l.edges).toContainEqual({ from: 'm11', to: 'm2', kind: 'lane' });
+    expect(l.rowCount).toBe(12 - 8 + 1);
+  });
+
+  it("forkPoint: collapses trunk commits beside a branch too, so its tip isn't pushed down", () => {
+    // x is 8 long, forked 20 commits down: it fits beside the trunk's tip.
+    const trunk = Array.from({ length: 24 }, (_, i) => `t${24 - i}`);
+    const x = Array.from({ length: 8 }, (_, i) => `x${8 - i}`);
+    const spec: Spec = { trunk, commits: Object.fromEntries(x.map((s, i) => [s, [x[i + 1] ?? 't4']])), branches: { x: 'x8' } };
+    const l = layout(spec, 'forkPoint');
+    expect(at(l, 't24')[1]).toBe(0);
+    expect(at(l, 'x8')[1]).toBe(0);
+    expect(at(l, 'x1')[1]).toBe(at(l, 't4')[1] - 1);
+    // The trunk keeps one row per place: a commit, the gap, then as many commits as fit.
+    expect(l.gaps).toHaveLength(1);
+    expect(l.nodes.filter((n) => n.lane === 0 && n.row < 8).map((n) => n.row)).toEqual([0, 1, 3, 4, 5, 6, 7]);
+    expect(l.gaps[0].row).toBe(2);
+    expect(l.nodes.length + l.gaps[0].hidden.length).toBe(32);
+    // Opened, everything is there again.
+    const open = computeLayout(graph(spec), { alignment: 'forkPoint', expandedGaps: new Set([l.gaps[0].key]) });
+    expect(open.gaps).toEqual([]);
+    expect(open.nodes).toHaveLength(32);
   });
 
   it('expands a gap on request', () => {
