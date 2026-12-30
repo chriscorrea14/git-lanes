@@ -430,6 +430,23 @@ describe('which branch was branched off which', () => {
     expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
   });
 
+  it("counts what's pushed when the branch is behind, with the remote's newest commits not loaded", () => {
+    // feat was branched off dev and both are pushed; someone then pushed more to origin/dev.
+    const spec = (dev: Partial<Branch>): Spec => ({
+      trunk: ['m1'],
+      commits: { d3: ['d2'], f1: ['d2'], d2: ['d1'], d1: ['m1'] },
+      branches: {
+        dev: { tip: 'd3', upstream: 'origin/dev', upstreamRemote: 'origin', ...dev },
+        feat: { tip: 'f1', upstream: 'origin/feat', upstreamRemote: 'origin', upstreamSha: 'f1', createdFrom: 'origin/dev' },
+      },
+    });
+    for (const dev of [{ upstreamSha: 'd3' }, { upstreamSha: 'unpulled', behind: 2, remoteJoin: 'd3' }]) {
+      const l = layout(spec(dev));
+      expect(l.lanes.find((x) => x.name === 'dev')!.commits).toEqual(['d3', 'd2', 'd1']);
+      expect(edgeKinds(l)).toContain('f1->d2:fork');
+    }
+  });
+
   it('trusts the remote copy over merge messages', () => {
     const l = layout(forked({ base: 'b2', feat: pushed('a1', 'feat') }, { s2: "Merge branch 'other' into 'base'" }));
     expect(laneOf(l, 'feat')).toEqual(['a1', 's2', 's1']);
@@ -661,60 +678,5 @@ describe('upstream markers', () => {
     });
     expect(l.refs['a']).toContainEqual({ name: 'origin/x', kind: 'remote' });
     expect(l.nodes.filter((n) => n.unpushed).map((n) => n.sha).sort()).toEqual(['b', 'c']);
-  });
-});
-
-describe('fit tips on screen', () => {
-  const run = (p: string, n: number) => Array.from({ length: n }, (_, i) => `${p}${n - i}`); // p<n>..p1
-  const chain = (shas: string[], base: string) => Object.fromEntries(shas.map((s, i) => [s, [shas[i + 1] ?? base]]));
-  // x is built on y's tip, y on z's tip: z's tip is 30 rows down.
-  const spec: Spec = {
-    trunk: ['m2', 'm1'],
-    commits: { ...chain(run('x', 20), 'y10'), ...chain(run('y', 10), 'z5'), ...chain(run('z', 5), 'm1'), side: ['x10'] },
-    branches: { x: 'x20', y: 'y10', z: 'z5', side: 'side' },
-  };
-  const fit = (fitRows: number, extra = {}) => computeLayout(graph(spec), { alignment: 'fitTips', fitRows, ...extra });
-  const lowestTip = (l: Layout) => Math.max(...['x20', 'y10', 'z5', 'side'].map((s) => at(l, s)[1]));
-
-  it('is the same as top when everything already fits', () => {
-    expect(at(layout(spec), 'z5')[1]).toBe(30);
-    expect(fit(31).gaps).toEqual([]);
-    expect(fit(31).nodes).toEqual(layout(spec).nodes);
-  });
-
-  it('gets every tip into the available rows, whatever their number', () => {
-    for (let rows = 5; rows <= 30; rows++) {
-      const l = fit(rows);
-      expect(lowestTip(l)).toBeLessThan(rows);
-      // Every commit is either drawn or in a fold, and no parent is above its child.
-      expect(l.nodes.length + l.folded.size).toBe(Object.keys(graph(spec).commits).length);
-      const row = (s: string) => (l.nodeBySha.get(s) ?? l.folded.get(s))!.row;
-      for (const e of l.edges) expect(row(e.to)).toBeGreaterThanOrEqual(row(e.from));
-    }
-  });
-
-  it('folds no more than it has to', () => {
-    expect(lowestTip(fit(30))).toBeGreaterThanOrEqual(27);
-  });
-
-  it('keeps fork points in sight while plain commits are enough', () => {
-    expect(fit(12).nodeBySha.has('x10')).toBe(true);
-    expect(fit(5).nodeBySha.has('x10')).toBe(false);
-    // The branches still fork there, inside the fold.
-    expect(fit(5).edges).toContainEqual({ from: 'x11', to: 'x10', kind: 'fork' });
-  });
-
-  it('opens a fold, also when a resize made it start elsewhere', () => {
-    const [first] = fit(12).gaps;
-    const l = fit(16, { expandedGaps: new Set(first.hidden) });
-    for (const sha of first.hidden) expect(l.nodeBySha.has(sha)).toBe(true);
-  });
-
-  it('keeps the checked-out commit and the row a new branch is marked in', () => {
-    const raw = graph({ ...spec, branches: { ...(spec.branches as Record<string, string>), fresh: { tip: 'x5', noCommits: true } }, head: 'x3' });
-    const l = computeLayout(raw, { alignment: 'fitTips', fitRows: 14 });
-    expect(l.nodeBySha.has('x3')).toBe(true);
-    expect(l.nodeBySha.has('x5')).toBe(true);
-    expect(l.gaps.some((g) => g.row === l.nodeBySha.get('x5')!.row - 1)).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 import './style.css';
-import { computeLayout, type Alignment, type Gap, type Layout, type LayoutNode } from '../../src/graph/layout';
+import { computeLayout, type Alignment, type Layout, type LayoutNode } from '../../src/graph/layout';
 import type { FileChange, HostMessage, LineStats, PushMode, RepoOption, Settings, WebviewMessage } from '../../src/protocol';
 import type { RebaseState } from '../../src/rebase/execute';
 import type { MergeState } from '../../src/merge/merge';
@@ -81,7 +81,6 @@ app.innerHTML = `
     <label>Align
       <select class="align">
         <option value="top">Tips at top</option>
-        <option value="fitTips">Fit tips on screen</option>
         <option value="forkPoint">Near fork point</option>
       </select>
     </label>
@@ -129,7 +128,6 @@ const $ = <T extends Element>(sel: string) => app.querySelector<T>(sel)!;
 const svg = $<SVGSVGElement>('svg.graph');
 const headers = $<HTMLDivElement>('.headers');
 const scroller = $<HTMLDivElement>('.scroller');
-const mainArea = $<HTMLDivElement>('.main');
 const details = $<HTMLDivElement>('.details');
 const popover = $<HTMLDivElement>('.popover');
 const banner = $<HTMLDivElement>('.banner');
@@ -184,7 +182,6 @@ repoSelect.addEventListener('change', () => {
 });
 alignSelect.addEventListener('change', () => {
   state.settings.alignment = alignSelect.value as Alignment;
-  if (state.settings.alignment === 'fitTips') state.expandedGaps.clear(); // opened folds push tips off screen
   relayout();
   send({ type: 'setAlignment', alignment: state.settings.alignment });
 });
@@ -277,35 +274,10 @@ function showRepo(root: string) {
 
 // ---------- Layout + render ----------
 
-/**
- * Rows between the branch names and the bottom of the panel. The details pane isn't subtracted:
- * the graph would otherwise refold under the pointer whenever a commit is clicked.
- */
-function rowsOnScreen(): number {
-  const scrollbar = scroller.offsetHeight - scroller.clientHeight;
-  return Math.max(1, Math.floor((mainArea.clientHeight - state.settings.headerHeight - 1 - scrollbar) / ROW_H));
-}
-
-/** `fitTips` depends on the panel's height: lay out again if a different number of rows fits now. */
-let fittedRows = 0;
-function refit() {
-  // A hidden tab has no height; keep its layout.
-  if (state.settings.alignment === 'fitTips' && mainArea.clientHeight && rowsOnScreen() !== fittedRows) relayout();
-}
-
-/** Opens a collapsed gap or fold. */
-function openGap(gap: Gap) {
-  // All of a fold's commits: after a resize it may start at a different one.
-  for (const sha of gap.fold ? gap.hidden : [gap.key]) state.expandedGaps.add(sha);
-  relayout();
-}
-
 function relayout() {
   if (!state.raw) return;
-  if (mainArea.clientHeight) fittedRows = rowsOnScreen();
   state.layout = computeLayout(state.raw, {
     alignment: state.settings.alignment,
-    fitRows: fittedRows,
     expandedGaps: state.expandedGaps,
     hiddenChains: new Set(Object.keys(state.chains)),
     hideMergedLanes: !state.settings.showMergedLanes,
@@ -338,8 +310,10 @@ function goToMatch(i: number) {
   const layout = state.layout;
   if (sha && layout && !layout.nodeBySha.has(sha)) {
     const gap = layout.gaps.find((g) => g.hidden.includes(sha));
-    if (gap) openGap(gap);
-    else render();
+    if (gap) {
+      state.expandedGaps.add(gap.key);
+      relayout();
+    } else render();
   } else render();
   const node = sha ? state.layout?.nodeBySha.get(sha) : undefined;
   if (node) {
@@ -411,15 +385,12 @@ function renderChrome() {
   banner.append(scm);
 }
 
-/** Where a commit is drawn; for one in a fold, the fold's row. */
-const nodeOf = (layout: Layout, sha: string) => layout.nodeBySha.get(sha) ?? layout.folded.get(sha);
-
 /** A branch's header text: name, worktree marker, ahead/behind. */
 function branchLabel(b: Branch, layout: Layout): string {
   let label = b.name;
   if (b.worktree) label += ' ⎇';
   if (b.upstream && b.ahead + b.behind > 0) {
-    const diverged = b.ahead > 0 && b.behind > 0 && !(b.upstreamSha && nodeOf(layout, b.upstreamSha));
+    const diverged = b.ahead > 0 && b.behind > 0 && !(b.upstreamSha && layout.nodeBySha.has(b.upstreamSha));
     // Counts against another branch (e.g. the one this was created from) say so.
     const tracks = otherUpstream(b);
     const vs = tracks ? ` vs ${tracks}` : '';
@@ -520,40 +491,22 @@ function render() {
 
   // Gaps.
   for (const gap of layout.gaps) {
-    if (gap.fold) continue; // drawn over the lines, below
     const g = el('g', { class: 'gap' }, svg);
     const y = rowY(gap.row);
     el('line', { x1: laneX(0), x2: laneX(0), y1: y - ROW_H / 2, y2: y + ROW_H / 2, class: 'edge gap-line' }, g);
     const t = el('text', { x: laneX(0) + 10, y: y + 4, class: 'gap-text' }, g);
     t.textContent = `… ${gap.hidden.length} commits …`;
-    g.addEventListener('click', () => openGap(gap));
+    g.addEventListener('click', () => {
+      state.expandedGaps.add(gap.key);
+      relayout();
+    });
   }
 
   // Edges.
   const edgeLayer = el('g', { class: 'edges' }, svg);
-  // Lanes whose line runs into or out of a fold, by the fold's row. A lane that's entirely inside a
-  // fold (a merge folded along with what it merged) isn't drawn.
-  const foldLanes = new Map<number, Set<number>>(layout.gaps.filter((g) => g.fold).map((g) => [g.row, new Set()]));
-  for (const e of foldLanes.size ? layout.edges : []) {
-    const a = nodeOf(layout, e.from)!;
-    const b = nodeOf(layout, e.to)!;
-    if (a.row === b.row) continue;
-    foldLanes.get(b.row)?.add(b.lane);
-    if (a.lane === b.lane) foldLanes.get(a.row)?.add(a.lane);
-  }
-  const drawn = new Set<string>();
   for (const e of layout.edges) {
-    const a = nodeOf(layout, e.from)!;
-    const b = nodeOf(layout, e.to)!;
-    if (foldLanes.size) {
-      if (a.row === b.row && (a.lane === b.lane || e.kind === 'merge')) continue;
-      if (foldLanes.has(a.row) && !foldLanes.get(a.row)!.has(a.lane)) continue;
-      // Folded commits share a place, so several lines can be the same one.
-      const line = [a.row, a.lane, b.row, b.lane, e.kind].join();
-      if (drawn.has(line)) continue;
-      drawn.add(line);
-      if (a.row === b.row) foldLanes.get(b.row)!.add(b.lane); // forks off a commit in the same fold
-    }
+    const a = layout.nodeBySha.get(e.from)!;
+    const b = layout.nodeBySha.get(e.to)!;
     const x1 = laneX(a.column);
     const y1 = rowY(a.row);
     const x2 = laneX(b.column);
@@ -577,23 +530,6 @@ function render() {
       { d, class: `edge ${e.kind}${onHead ? ' on-head' : ' off'}${e.kind === 'lane' && a.unpulled ? ' unpulled' : ''}`, stroke: colorOf(layout, a.lane), 'data-from': e.from, 'data-to': e.to },
       edgeLayer,
     );
-  }
-
-  // Folds: the lines of lanes with folded commits break into dots.
-  for (const gap of layout.gaps) {
-    if (!gap.fold) continue;
-    const g = el('g', { class: 'gap fold' }, svg);
-    const y = rowY(gap.row);
-    el('rect', { x: 0, y: y - ROW_H / 2, width, height: ROW_H, class: 'fold-band' }, g);
-    for (const idx of foldLanes.get(gap.row)!) {
-      const x = laneX(layout.lanes[idx].column);
-      const onHead = gap.hidden.some((s) => layout.headPath.has(s) && layout.folded.get(s)!.lane === idx);
-      el('rect', { x: x - 3, y: y - 8, width: 6, height: 16, class: 'fold-break' }, g);
-      for (const dy of [-5, 0, 5]) el('circle', { cx: x, cy: y + dy, r: 1.5, class: onHead ? '' : 'off', fill: colorOf(layout, idx) }, g);
-    }
-    const t = el('text', { x: msgX, y: y + 4, class: 'gap-text' }, g);
-    t.textContent = `… ${gap.hidden.length} commits folded, click to show …`;
-    g.addEventListener('click', () => openGap(gap));
   }
 
   // Nodes. Commits only on the remote copy so far are smaller.
@@ -717,7 +653,6 @@ headers.addEventListener('pointermove', (ev) => {
 headers.addEventListener('pointerup', () => {
   if (!headerDrag) return;
   headerDrag = undefined;
-  refit();
   send({ type: 'setHeaderHeight', height: state.settings.headerHeight });
 });
 headers.addEventListener('dblclick', (ev) => {
@@ -733,7 +668,6 @@ headers.addEventListener('dblclick', (ev) => {
   const fit = Math.ceil(longest * Math.sin((LABEL_ANGLE * Math.PI) / 180) + 16);
   state.settings.headerHeight = Math.min(HEADER_MAX, Math.max(HEADER_MIN, fit));
   applyHeaderHeight();
-  refit();
   send({ type: 'setHeaderHeight', height: state.settings.headerHeight });
 });
 
@@ -900,7 +834,7 @@ function showPopover(sha: string, anchor: Element, pinned: boolean, mouse?: Poin
   }
   // For merge commits: what each extra parent brought in, and where it sits in the graph.
   for (const p of c.parents.slice(1)) {
-    const at = state.layout && nodeOf(state.layout, p);
+    const at = state.layout?.nodeBySha.get(p);
     const where = at ? state.layout!.lanes[at.lane].name ?? 'merged lane' : undefined;
     const pc = raw.commits[p];
     add('pop-mergeof', `⤶ Merges in ${p.slice(0, 7)}${where ? ` (${where})` : ''}${pc ? ` "${pc.subject}"` : ''}`);
@@ -1266,8 +1200,6 @@ window.addEventListener('resize', () => {
   render();
   replacePinned();
 });
-// Covers the panel being resized and anything above the graph (toolbar wrapping, a banner) growing.
-new ResizeObserver(refit).observe(mainArea);
 scroller.addEventListener('scroll', () => {
   replacePinned();
   if (!state.pinned) hidePopover();

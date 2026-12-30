@@ -209,8 +209,10 @@ export async function loadRepo(git: Git, opts: LoadOptions): Promise<RawGraph> {
     branches
       .filter((b) => b.behind > 0 && b.upstreamSha && !otherUpstream(b))
       .map(async (b) => {
-        const out = await git.run(['rev-list', '--first-parent', b.upstreamSha!, '--not', b.tip, trunkTip, '--']);
-        return { b, needed: out.split('\n').some((sha) => commits[sha]) };
+        const out = await git.run(['rev-list', '--first-parent', '--parents', b.upstreamSha!, '--not', b.tip, trunkTip, '--']);
+        const unpulled = out.trim().split('\n').map((line) => line.split(' ')); // [sha, ...parents], newest first
+        b.remoteJoin = unpulled.at(-1)![1];
+        return { b, needed: unpulled.some(([sha]) => commits[sha]) };
       }),
   );
   const shown = ahead.filter((a) => a.needed).map((a) => a.b);

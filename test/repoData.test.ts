@@ -174,7 +174,7 @@ describe('loadRepo', () => {
     repo.sh('update-ref', 'refs/remotes/origin/dev', r2);
     repo.sh('reset', '-q', '--hard', d1);
     const before = await loadRepo(repo.git, { trunkCommits: 50 });
-    expect(before.branches[0]).toMatchObject({ name: 'dev', behind: 2 });
+    expect(before.branches[0]).toMatchObject({ name: 'dev', behind: 2, remoteJoin: d1 });
     expect(before.branches[0].showRemote).toBeUndefined();
     expect(before.commits[r2]).toBeUndefined();
 

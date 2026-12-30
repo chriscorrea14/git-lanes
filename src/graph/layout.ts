@@ -1,8 +1,7 @@
 import type { Branch, RawGraph } from '../types';
 import { otherUpstream } from './upstream';
 
-/** `fitTips` is `top`, with commits between the tips folded until every tip is in the first `fitRows` rows. */
-export type Alignment = 'top' | 'forkPoint' | 'fitTips';
+export type Alignment = 'top' | 'forkPoint';
 
 export interface Lane {
   index: number;
@@ -52,8 +51,6 @@ export interface Gap {
   /** Stable key (first hidden sha) used to expand it. */
   key: string;
   hidden: string[];
-  /** Folds rows across all lanes to keep the branch tips on screen (not just an idle stretch of trunk). */
-  fold?: boolean;
 }
 
 export interface RefLabel {
@@ -77,14 +74,10 @@ export interface Layout {
   /** Hidden side-chain top -> number of commits in it (counting nested merged-in chains). */
   foldedSizes: Record<string, number>;
   nodeBySha: Map<string, LayoutNode>;
-  /** Commits inside a fold, at the fold's row. Edges can start or end at them. */
-  folded: Map<string, LayoutNode>;
 }
 
 export interface LayoutOptions {
   alignment: Alignment;
-  /** For `fitTips`: how many rows fit on screen. */
-  fitRows?: number;
   /** Tops of merged-in side chains not to draw (their changes are already on trunk). */
   hiddenChains?: Set<string>;
   /** Don't draw any merged-in side chains. */
@@ -188,7 +181,9 @@ function reservedForBases(raw: ShownGraph, isBranchCommit: (sha: string) => bool
     .map((b) => {
       const chain = firstParents(b.tip);
       // The commits pushed under this branch's own name.
-      const ownRemote = b.remoteOf ? b.tip : b.upstreamRemote && b.upstream === `${b.upstreamRemote}/${b.name}` ? b.upstreamSha : undefined;
+      // If its remote copy is ahead, its newest commits may not be loaded: start where they join in.
+      const pushed = b.upstreamSha && raw.commits[b.upstreamSha] ? b.upstreamSha : b.remoteJoin;
+      const ownRemote = b.remoteOf ? b.tip : b.upstreamRemote && b.upstream === `${b.upstreamRemote}/${b.name}` ? pushed : undefined;
       return { b, chain, set: new Set(chain), remote: new Set(firstParents(ownRemote)) };
     })
     .filter((x) => x.chain.length);
@@ -483,7 +478,7 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   }
   const topo = topoOrder(shas, children, parents);
   const rawRow = new Map<string, number>();
-  if (opts.alignment !== 'forkPoint') {
+  if (opts.alignment === 'top') {
     for (const sha of topo) {
       rawRow.set(sha, Math.max(-1, ...children.get(sha)!.map((c) => rawRow.get(c)!)) + 1);
     }
@@ -653,10 +648,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const crossLane = new Set<string>();
   for (const e of edges) if (e.kind !== 'lane') crossLane.add(e.to);
   const lastTrunk = raw.trunk.commits[raw.trunk.commits.length - 1];
-  const folds = new Map<number, number>(); // first row folded away -> the row after the last
-  let foldedTo = 0; // rows above this are left to `folds`
   const boring = (r: number) => {
-    if (r < foldedTo || byRow[r].length !== 1) return false;
+    if (byRow[r].length !== 1) return false;
     const sha = byRow[r][0];
     return (
       owner.get(sha) === 0 &&
@@ -670,73 +663,8 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
   const displayRow = new Array<number>(rowCount);
   const gaps: Gap[] = [];
   // An empty lane's marker goes in the row above its commit: leave room if that's a top one.
-  const firstRow = lanes.some((l) => l.startsAt && rawRow.get(l.startsAt) === 0) ? 1 : 0;
-
-  // --- Fit: fold rows between the tips until the lowest tip is on screen. ---
-  if (opts.alignment === 'fitTips' && opts.fitRows) {
-    // What folding a row would hide: 0 plain commits, 1 merges or a remote's position, 2 a fork point,
-    // 3 a tip (never folded).
-    const cost = new Array<number>(rowCount).fill(0);
-    const atLeast = (sha: string | undefined, c: number) => {
-      const r = sha && rawRow.get(resolve(sha) ?? '');
-      if (typeof r === 'number') cost[r] = Math.max(cost[r], c);
-    };
-    for (const e of edges) {
-      if (e.kind === 'fork') atLeast(e.to, 2);
-      if (e.kind === 'merge') [e.from, e.to].forEach((s) => atLeast(s, 1));
-    }
-    for (const b of [raw.trunk, ...raw.branches]) {
-      // Branches already in trunk have no lane, just a label that can be thousands of commits down.
-      const at = resolve(b.tip);
-      if (at && owner.get(at) !== newIndex.get(0)) atLeast(at, 3);
-      atLeast(b.upstreamSha, 1);
-    }
-    atLeast(raw.head.sha, 3);
-    for (const l of lanes) {
-      if (l.kind !== 'merged') atLeast(l.commits[0], 3);
-      if (!l.startsAt) continue;
-      atLeast(l.startsAt, 3);
-      const above = rawRow.get(l.startsAt)! - 1; // where its marker is drawn
-      if (above >= 0) cost[above] = 3;
-    }
-    const lowest = cost.lastIndexOf(3);
-    const room = opts.fitRows - firstRow;
-    /** Foldable stretches above the lowest tip, folding only rows that cost up to `max`. */
-    const stretches = (max: number) => {
-      const found: [number, number][] = [];
-      for (let r = 0; r < lowest; r++) {
-        const last = found[found.length - 1];
-        if (cost[r] > max) continue;
-        if (last?.[1] === r) last[1]++;
-        else found.push([r, r + 1]);
-      }
-      return found;
-    };
-    /** Rows taken when each stretch shows its first `keep` rows and folds the rest into one. */
-    const height = (found: [number, number][], keep: number) =>
-      lowest + 1 - found.reduce((n, [a, b]) => n + Math.max(0, b - a - keep - 1), 0);
-    if (lowest >= room) {
-      const found = [0, 1, 2].map(stretches).find((f, i) => i === 2 || height(f, 0) <= room)!;
-      let keep = lowest;
-      while (keep > 0 && height(found, keep) > room) keep--;
-      foldedTo = lowest + 1;
-      for (const [a, b] of found) {
-        const opened = byRow.slice(a + keep, b).some((row) => row.some((s) => opts.expandedGaps?.has(s)));
-        if (b - a - keep >= 2 && !opened) folds.set(a + keep, b);
-      }
-    }
-  }
-
-  let out = firstRow;
+  let out = lanes.some((l) => l.startsAt && rawRow.get(l.startsAt) === 0) ? 1 : 0;
   for (let r = 0; r < rowCount; ) {
-    const foldEnd = folds.get(r);
-    if (foldEnd) {
-      const hidden = byRow.slice(r, foldEnd).flat();
-      gaps.push({ row: out, key: hidden[0], hidden, fold: true });
-      for (; r < foldEnd; r++) displayRow[r] = -1;
-      out++;
-      continue;
-    }
     let end = r;
     while (end < rowCount && boring(end)) end++;
     // Keep one visible boring row on each side of the gap for context.
@@ -757,37 +685,34 @@ export function computeLayout(raw: RawGraph, opts: LayoutOptions): Layout {
     }
   }
 
-  const nodeAt = (sha: string, row: number): LayoutNode => ({
-    sha,
-    lane: owner.get(sha)!,
-    column: sortedLanes[owner.get(sha)!].column,
-    row,
-    unpushed: unpushed.has(sha),
-    unpulled: unpulled.has(sha),
-    merge: raw.commits[sha].parents.length > 1,
-  });
   const nodes: LayoutNode[] = [];
-  for (const [sha, r] of rawRow) if (displayRow[r] >= 0) nodes.push(nodeAt(sha, displayRow[r]));
+  for (const [sha, r] of rawRow) {
+    if (displayRow[r] < 0) continue;
+    nodes.push({
+      sha,
+      lane: owner.get(sha)!,
+      column: sortedLanes[owner.get(sha)!].column,
+      row: displayRow[r],
+      unpushed: unpushed.has(sha),
+      unpulled: unpulled.has(sha),
+      merge: raw.commits[sha].parents.length > 1,
+    });
+  }
   nodes.sort((a, b) => a.row - b.row || a.lane - b.lane);
   const nodeBySha = new Map(nodes.map((n) => [n.sha, n]));
-  const folded = new Map<string, LayoutNode>();
-  for (const g of gaps) if (g.fold) for (const sha of g.hidden) folded.set(sha, nodeAt(sha, g.row));
 
-  // Edges into hidden gap rows are rerouted to the commit below the gap. Folds keep theirs: they're
-  // drawn into and out of the fold's row.
+  // Edges into hidden gap rows are rerouted to the commit below the gap.
   const hiddenNext = new Map<string, string>();
   for (const g of gaps) {
-    if (g.fold) continue;
     const after = raw.trunk.commits[raw.trunk.commits.indexOf(g.hidden[g.hidden.length - 1]) + 1];
     for (const h of g.hidden) hiddenNext.set(h, after);
   }
-  const placed = (sha: string) => nodeBySha.has(sha) || folded.has(sha);
   const shownEdges = edges
-    .filter((e) => placed(e.from))
-    .map((e) => (placed(e.to) ? e : { ...e, to: hiddenNext.get(e.to)! }))
-    .filter((e) => e.to && placed(e.to));
+    .filter((e) => nodeBySha.has(e.from))
+    .map((e) => (nodeBySha.has(e.to) ? e : { ...e, to: hiddenNext.get(e.to)! }))
+    .filter((e) => e.to && nodeBySha.has(e.to));
 
-  return { lanes: sortedLanes, nodes, edges: shownEdges, gaps, rowCount: out, columnCount: nextColumn, refs, headPath, foldedMerges, foldedSizes, nodeBySha, folded };
+  return { lanes: sortedLanes, nodes, edges: shownEdges, gaps, rowCount: out, columnCount: nextColumn, refs, headPath, foldedMerges, foldedSizes, nodeBySha };
 }
 
 /**

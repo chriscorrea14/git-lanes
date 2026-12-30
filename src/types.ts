@@ -26,6 +26,8 @@ export interface Branch {
   behind: number;
   /** Other local branches are built on commits of its remote copy that it doesn't have: those are loaded and drawn. */
   showRemote?: boolean;
+  /** For a branch behind its own remote copy: the commit that copy's unpulled first-parent commits start from. */
+  remoteJoin?: string;
   /** Detached HEAD pseudo-branch. */
   detached?: boolean;
   /** Path of another worktree that has this branch checked out (git won't check it out here too). */

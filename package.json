@@ -51,12 +51,10 @@
           "type": "string",
           "enum": [
             "top",
-            "fitTips",
             "forkPoint"
           ],
           "enumDescriptions": [
             "All branch tips near the top",
-            "Like top, folding commits so every branch tip is on screen without scrolling",
             "Each branch sits just above its fork point"
           ],
           "default": "top",
